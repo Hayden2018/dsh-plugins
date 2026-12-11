@@ -8,7 +8,7 @@ This repository is a personal collection of seven plugins designed for **DeepSee
 
 ### `dsh-playwright`
 
-A major rewrite of [`whklwhkl/dsh-playwright`](https://github.com/whklwhkl/dsh-playwright) providing browser automation for DeepSeek Harness powered directly by `playwright-core` in the Host process, with no external bridge service required. It provides a suite of `browser_*` tools for navigating pages, clicking and filling elements, evaluating JavaScript, extracting raw text or HTML, managing tabs, and capturing screenshots. Beyond launching an isolated Chromium instance on demand, it can attach at runtime over CDP to an already-running Chrome or Edge browser—reusing your active logins, cookies, extensions, and open tabs without restarting the harness. It also ships with an on-demand `playwright-browser-tips` skill backed by a structured site map for per-site tactics and selector recovery, while leaving CAPTCHAs and anti-bot challenges strictly to the user.
+A major rewrite of [`whklwhkl/dsh-playwright`](https://github.com/whklwhkl/dsh-playwright) providing browser automation for DeepSeek Harness powered directly by `playwright-core` in the Host process, with no external bridge service required. It provides a suite of `browser_*` tools for navigating pages, clicking and filling elements, evaluating JavaScript, extracting raw text or HTML, managing tabs, and capturing screenshots. Beyond launching an isolated Chromium instance on demand, it can attach at runtime over CDP to an already-running Chrome or Edge browser—reusing your active logins, cookies, extensions, and open tabs without restarting the harness.
 
 ### `dsh-knowledge-graph`
 
