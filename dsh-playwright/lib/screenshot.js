@@ -1,7 +1,35 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { withAbort, throwIfAborted } from './async.js';
-import { SHOT_DIR } from './settings.js';
+import { MAX_SHOT_FILES, SHOT_DIR } from './settings.js';
+
+const AUTO_SHOT_RE = /^shot-\d+\.png$/;
+
+/** Keep the newest auto-named screenshots; explicitly named files are never pruned. */
+async function pruneAutoShots() {
+  if (!MAX_SHOT_FILES || MAX_SHOT_FILES <= 0) return;
+  try {
+    const names = await fs.promises.readdir(SHOT_DIR);
+    const autoShots = names.filter((name) => AUTO_SHOT_RE.test(name));
+    if (autoShots.length <= MAX_SHOT_FILES) return;
+    const withStats = await Promise.all(
+      autoShots.map(async (name) => {
+        const full = path.join(SHOT_DIR, name);
+        try {
+          const stat = await fs.promises.stat(full);
+          return { full, mtimeMs: stat.mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+    );
+    const valid = withStats.filter(Boolean).sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const stale = valid.slice(MAX_SHOT_FILES);
+    await Promise.all(stale.map((item) => fs.promises.unlink(item.full).catch(() => {})));
+  } catch {
+    // Best-effort cleanup must never break screenshot capture.
+  }
+}
 
 /** Persist an inline image best-effort; the screenshot file remains authoritative. */
 async function inlineImage(ctx, displayPath, data, signal) {
@@ -38,16 +66,23 @@ async function inlineImage(ctx, displayPath, data, signal) {
   }
 }
 
-export async function captureScreenshot(ctx, page, args, signal) {
+export async function captureScreenshot(ctx, page, args, signal, locator = null) {
   throwIfAborted(signal);
+  const autoNamed = !args.filename;
   const name = args.filename || `shot-${Date.now()}.png`;
   const abs = path.resolve(SHOT_DIR, name);
-  const data = await page.screenshot({ fullPage: !!args.fullPage, signal });
+  const timeout = args.timeout ?? 10000;
+  const data = locator
+    ? await locator.screenshot({ timeout, signal })
+    : await page.screenshot({ fullPage: !!args.fullPage, signal });
   throwIfAborted(signal);
   fs.mkdirSync(path.dirname(abs), { recursive: true });
   // Let an already-started write finish rather than aborting it mid-file.
   // The caller can still settle promptly; the path is returned only on success.
   await withAbort(fs.promises.writeFile(abs, data), signal);
+  if (autoNamed) {
+    await pruneAutoShots();
+  }
   const image = await inlineImage(ctx, abs, data, signal);
   return image ? { path: abs, image } : { path: abs };
 }

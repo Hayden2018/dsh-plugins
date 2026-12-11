@@ -6,6 +6,8 @@ import {
   CHROMIUM_PATH,
   CLOSE_BUDGET_MS,
   CONNECT_TIMEOUT_MS,
+  MAX_LOG_ENTRIES,
+  MAX_LOG_TEXT_CHARS,
   RTT_BUDGET_MS,
 } from './settings.js';
 import { cdpCandidates, diagnoseEndpoint } from './cdp.js';
@@ -14,6 +16,14 @@ import { startChromeAutoApprove } from './win-cdp-auto-approve.js';
 
 function supersededError() {
   return new Error('Browser setup was superseded by a newer session operation');
+}
+
+function safePageUrl(target) {
+  try {
+    return target && !target.isClosed() ? target.url() : '';
+  } catch {
+    return '';
+  }
 }
 
 export function createBrowserSession({ autoApprove = () => false, onAutoApproveError = () => {} } = {}) {
@@ -26,6 +36,223 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
   let generation = 0;
   const matchedHints = new WeakMap();
   const approvalHelpers = new Set();
+  const instrumentedPages = new WeakSet();
+  const instrumentedContexts = new WeakSet();
+  const logEntries = [];
+  let logSeq = 0;
+  let internalPageCreates = 0;
+  let pendingDialog = null;
+  let activeAction = null;
+  let dialogBoundPage = null;
+
+  function pushLog(entry) {
+    const capped = { ...entry };
+    if (typeof capped.text === 'string' && capped.text.length > MAX_LOG_TEXT_CHARS) {
+      capped.text = `${capped.text.slice(0, MAX_LOG_TEXT_CHARS)}… [truncated]`;
+    }
+    logEntries.push({
+      seq: ++logSeq,
+      ts: new Date().toISOString(),
+      ...capped,
+    });
+    if (logEntries.length > MAX_LOG_ENTRIES) {
+      logEntries.splice(0, logEntries.length - MAX_LOG_ENTRIES);
+    }
+  }
+
+  /**
+   * A dialog never blocks the tool call that triggered it: an explicit policy
+   * settles it in place, an alert is accepted, and any other dialog becomes the
+   * pending dialog that pauses the action until browser_dialog resolves it.
+   */
+  function onDialog(dialog) {
+    const type = dialog.type();
+    const message = dialog.message();
+    const defaultValue = dialog.defaultValue();
+    const action = activeAction;
+
+    if (action && action.dialogPolicy) {
+      const policy = action.dialogPolicy;
+      const promptText = action.promptText;
+      action.dialogPolicy = null;
+      action.promptText = undefined;
+      const handled = policy === 'accept' ? 'accepted' : 'dismissed';
+      action.dialogs.push({ type, message, handled });
+      const op =
+        policy === 'accept'
+          ? dialog.accept(promptText !== undefined ? String(promptText) : undefined)
+          : dialog.dismiss();
+      Promise.resolve(op).catch(() => {});
+      return;
+    }
+
+    if (type === 'alert') {
+      if (action) action.dialogs.push({ type, message, handled: 'accepted' });
+      pushLog({ kind: 'console', level: 'info', text: `[alert] ${message}`, url: safePageUrl(page) });
+      Promise.resolve(dialog.accept()).catch(() => {});
+      return;
+    }
+
+    const entry = {
+      dialog,
+      type,
+      message,
+      defaultValue,
+      page: dialogBoundPage || page,
+      actionPromise: null,
+    };
+    pendingDialog = entry;
+    if (action && action.onDialogPaused) {
+      const notify = action.onDialogPaused;
+      action.onDialogPaused = null;
+      notify(entry);
+    }
+  }
+
+  /** The dialog listener follows the current page so switching tabs cannot leak it. */
+  function syncDialogListener(nextPage) {
+    if (dialogBoundPage === nextPage) return;
+    if (dialogBoundPage) {
+      try {
+        dialogBoundPage.off('dialog', onDialog);
+      } catch {
+        // Ignore errors from already-closed pages.
+      }
+      dialogBoundPage = null;
+    }
+    if (nextPage && !nextPage.isClosed()) {
+      nextPage.on('dialog', onDialog);
+      dialogBoundPage = nextPage;
+    }
+  }
+
+  function attachPageListeners(targetPage) {
+    if (!targetPage || instrumentedPages.has(targetPage)) return;
+    instrumentedPages.add(targetPage);
+    targetPage.on('console', (msg) => {
+      pushLog({
+        kind: 'console',
+        level: msg.type(),
+        text: msg.text(),
+        url: safePageUrl(targetPage),
+      });
+    });
+    targetPage.on('pageerror', (err) => {
+      pushLog({
+        kind: 'pageerror',
+        level: 'error',
+        text: err && err.message ? String(err.message) : String(err),
+        url: safePageUrl(targetPage),
+      });
+    });
+    targetPage.on('requestfailed', (req) => {
+      const failure = req.failure();
+      pushLog({
+        kind: 'network',
+        level: 'error',
+        method: req.method(),
+        url: req.url(),
+        failure: failure && failure.errorText ? failure.errorText : 'failed',
+      });
+    });
+    targetPage.on('response', (res) => {
+      const status = res.status();
+      if (status >= 400) {
+        pushLog({
+          kind: 'network',
+          level: status >= 500 ? 'error' : 'warning',
+          method: res.request().method(),
+          url: res.url(),
+          status,
+          statusText: res.statusText(),
+        });
+      }
+    });
+    targetPage.on('close', () => {
+      if (pendingDialog && pendingDialog.page === targetPage) {
+        pendingDialog = null;
+      }
+      if (dialogBoundPage === targetPage) {
+        dialogBoundPage = null;
+      }
+    });
+  }
+
+  /** Popups are pages the plugin did not create itself while an action is running. */
+  function attachContextListeners(targetContext) {
+    if (!targetContext || instrumentedContexts.has(targetContext)) return;
+    instrumentedContexts.add(targetContext);
+    targetContext.on('page', (newPage) => {
+      attachPageListeners(newPage);
+      if (internalPageCreates === 0 && activeAction) {
+        activeAction.openedPages.push(newPage);
+        if (activeAction.onPopup) {
+          const notify = activeAction.onPopup;
+          activeAction.onPopup = null;
+          notify(newPage);
+        }
+      }
+    });
+  }
+
+  function setCurrentPage(nextPage) {
+    page = nextPage || null;
+    if (page) attachPageListeners(page);
+    syncDialogListener(page);
+    return page;
+  }
+
+  async function resolveOpenedTabs(openedPages) {
+    if (!openedPages || !openedPages.length || !context) return [];
+    const live = context.pages().filter((candidate) => !candidate.isClosed());
+    const tabs = [];
+    for (const candidate of openedPages) {
+      if (candidate.isClosed()) continue;
+      if (safePageUrl(candidate) === 'about:blank') {
+        // A popup starts blank; give it a brief moment to commit its first URL.
+        await withBudget(candidate.waitForLoadState('commit'), 300, undefined);
+      }
+      if (candidate.isClosed()) continue;
+      const index = live.indexOf(candidate);
+      if (index >= 0) {
+        tabs.push({ index, url: safePageUrl(candidate) });
+      }
+    }
+    return tabs;
+  }
+
+  function pendingDialogInfo() {
+    if (!pendingDialog) return null;
+    if (pendingDialog.page && pendingDialog.page.isClosed()) {
+      pendingDialog = null;
+      return null;
+    }
+    return {
+      type: pendingDialog.type,
+      message: pendingDialog.message,
+      defaultValue: pendingDialog.defaultValue,
+    };
+  }
+
+  function assertNoPendingDialog() {
+    const info = pendingDialogInfo();
+    if (!info) return;
+    throw new Error(
+      `A ${info.type} dialog is open ("${info.message}"). Call browser_dialog({ action: "accept" | "dismiss" }) before running other page actions.`
+    );
+  }
+
+  function issueCounts() {
+    let consoleErrors = 0;
+    let pageErrors = 0;
+    let networkErrors = 0;
+    for (const entry of logEntries) {
+      if (entry.kind === 'console' && entry.level === 'error') consoleErrors++;
+      else if (entry.kind === 'pageerror') pageErrors++;
+      else if (entry.kind === 'network') networkErrors++;
+    }
+    return { consoleErrors, pageErrors, networkErrors };
+  }
 
   function nextGeneration() {
     for (const stop of approvalHelpers) stop();
@@ -60,6 +287,13 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
 
   function clearState() {
     const previous = { browser, mode };
+    syncDialogListener(null);
+    if (pendingDialog) {
+      const dangling = pendingDialog;
+      pendingDialog = null;
+      Promise.resolve(dangling.dialog.dismiss()).catch(() => {});
+    }
+    logEntries.length = 0;
     browser = null;
     page = null;
     context = null;
@@ -222,9 +456,17 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
   }
 
   async function createPage(targetContext, signal, token) {
-    const created = await acquire(() => targetContext.newPage(), signal, token, closePageBounded);
+    // Pages the plugin creates are not popups of the action that is running.
+    internalPageCreates++;
+    let created;
+    try {
+      created = await acquire(() => targetContext.newPage(), signal, token, closePageBounded);
+    } finally {
+      internalPageCreates--;
+    }
     try {
       assertCurrent(token, signal);
+      attachPageListeners(created);
       return created;
     } catch (error) {
       // The page exists but must never escape a stale setup; do not delay abort settlement.
@@ -240,14 +482,19 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
       void closePageBounded(created);
       throw error;
     }
-    page = created;
-    return created;
+    return setCurrentPage(created);
   }
 
   async function launchBrowser(signal, token) {
+    // Linux containers usually cannot run Chromium's sandbox; other hosts keep it
+    // unless PW_NO_SANDBOX opts out.
+    const useNoSandbox =
+      process.platform === 'linux' ||
+      process.env.PW_NO_SANDBOX === 'true' ||
+      process.env.PW_NO_SANDBOX === '1';
     const launchOptions = {
       headless: process.env.PW_HEADLESS !== 'false',
-      args: ['--no-sandbox', '--disable-dev-shm-usage'],
+      args: useNoSandbox ? ['--no-sandbox', '--disable-dev-shm-usage'] : [],
     };
     if (CHROMIUM_PATH) launchOptions.executablePath = CHROMIUM_PATH;
 
@@ -269,7 +516,8 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
       assertCurrent(token, signal);
       browser = localBrowser;
       context = localContext;
-      page = localPage;
+      attachContextListeners(localContext);
+      setCurrentPage(localPage);
       mode = 'launched';
       attachedEndpoint = null;
       return localPage;
@@ -310,7 +558,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
           try {
             localContext = await acquire(() => localBrowser.newContext(), signal, token, closeContextBounded);
             ownsContext = true;
-          } catch (error) {
+          } catch {
             assertCurrent(token, signal);
             localContext = null;
           }
@@ -325,7 +573,8 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
         assertCurrent(token, signal);
         browser = localBrowser;
         context = localContext;
-        page = localPage;
+        attachContextListeners(localContext);
+        setCurrentPage(localPage);
         mode = 'attached';
         attachedEndpoint = candidate;
         return localPage;
@@ -354,8 +603,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
         const next = await pickAttachedPage(context, undefined, false, signal);
         assertCurrent(token, signal);
         if (next) {
-          page = next;
-          return next;
+          return setCurrentPage(next);
         }
         // An attached browser can legitimately have no tabs. Create one in its existing
         // context rather than reconnecting and prompting for CDP consent again.
@@ -406,7 +654,9 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
         tabs: context ? context.pages().filter((candidate) => !candidate.isClosed()).length : 0,
       };
     }
-    const { title, unresponsive } = await titleOf(page, signal);
+    // A page with an open dialog cannot answer a title read; report the dialog instead.
+    const dialogInfo = pendingDialogInfo();
+    const { title, unresponsive } = dialogInfo ? { title: '', unresponsive: false } : await titleOf(page, signal);
     return {
       open: true,
       mode,
@@ -416,6 +666,8 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
       title,
       unresponsive,
       tabs: context ? context.pages().filter((candidate) => !candidate.isClosed()).length : 1,
+      pendingDialog: dialogInfo,
+      issues: issueCounts(),
     };
   }
 
@@ -453,9 +705,9 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
           signal
         );
         assertCurrent(token, signal);
-        page = next;
+        setCurrentPage(next);
       } else {
-        page = null;
+        setCurrentPage(null);
       }
     } else {
       const previous = clearState();
@@ -523,7 +775,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
         }
       }
       if (args.close) {
-        if (target === page) page = null;
+        if (target === page) setCurrentPage(null);
         let closeError = null;
         const outcome = await withAbort(
           withBudget(
@@ -548,7 +800,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
           closeFailed: closeError ? String(closeError.message || closeError) : 'unknown',
         };
       }
-      page = target;
+      setCurrentPage(target);
       await withAbort(
         withBudget(
           Promise.resolve().then(() => page.bringToFront()),
@@ -588,7 +840,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
           signal
         );
         assertCurrent(token, signal);
-        page = next;
+        setCurrentPage(next);
       } catch (error) {
         // A cancelled bringToFront must not wait for a stuck page's close budget.
         void closePageBounded(next);
@@ -596,7 +848,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
       }
       return;
     }
-    if (target === page) page = null;
+    if (target === page) setCurrentPage(null);
     await withAbort(
       withBudget(
         Promise.resolve().then(() => target.close()),
@@ -615,5 +867,180 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
     return previous.mode;
   }
 
-  return { ensurePage, status, attach, tabs, recoverWedgedPage, disconnect };
+  /** Open and select a fresh tab in the current browser, leaving existing tabs alone. */
+  async function openNewPage(signal) {
+    assertNoPendingDialog();
+    await ensurePage(signal);
+    throwIfAborted(signal);
+    const token = generation;
+    const created = await createPage(context, signal, token);
+    try {
+      await withAbort(
+        withBudget(
+          Promise.resolve().then(() => created.bringToFront()),
+          RTT_BUDGET_MS * 2,
+          undefined
+        ),
+        signal
+      );
+      return await publishPage(created, token, signal);
+    } catch (error) {
+      void closePageBounded(created);
+      throw error;
+    }
+  }
+
+  /**
+   * Run one page action with dialog and popup tracking. A confirm, prompt, or
+   * beforeunload dialog pauses the action and returns the dialog instead of
+   * leaving the tool call hanging until the dialog is resolved.
+   */
+  async function runAction(fn, options = {}, signal) {
+    const dialogPolicy = options.dialog;
+    if (dialogPolicy !== undefined && dialogPolicy !== 'accept' && dialogPolicy !== 'dismiss') {
+      throw new Error('dialog must be "accept" or "dismiss"');
+    }
+    assertNoPendingDialog();
+
+    let resolvePaused;
+    const pausedPromise = new Promise((resolve) => {
+      resolvePaused = resolve;
+    });
+    let resolvePopup;
+    const popupPromise = new Promise((resolve) => {
+      resolvePopup = resolve;
+    });
+    const action = {
+      dialogPolicy: dialogPolicy || null,
+      promptText: options.promptText,
+      dialogs: [],
+      openedPages: [],
+      onDialogPaused: (entry) => resolvePaused({ paused: true, entry }),
+      onPopup: (newPage) => resolvePopup(newPage),
+    };
+    activeAction = action;
+
+    const work = Promise.resolve().then(() => fn());
+    try {
+      const outcome = await Promise.race([
+        work.then((result) => ({ paused: false, result })),
+        pausedPromise,
+      ]);
+      if (outcome.paused) {
+        // The paused work resumes when the dialog is resolved; its late failure is handled there.
+        work.catch(() => {});
+        outcome.entry.actionPromise = work;
+        return {
+          result: null,
+          dialogPaused: {
+            type: outcome.entry.type,
+            message: outcome.entry.message,
+            defaultValue: outcome.entry.defaultValue,
+          },
+          dialogs: action.dialogs,
+          openedTabs: await resolveOpenedTabs(action.openedPages),
+        };
+      }
+      if (options.checkPopup && !action.openedPages.length) {
+        // Popups are opened asynchronously; give one a short moment to appear.
+        await withAbort(withBudget(popupPromise, 80, null), signal);
+      }
+      return {
+        result: outcome.result,
+        dialogPaused: null,
+        dialogs: action.dialogs,
+        openedTabs: await resolveOpenedTabs(action.openedPages),
+      };
+    } finally {
+      if (activeAction === action) activeAction = null;
+    }
+  }
+
+  async function handleDialog(args = {}, signal) {
+    throwIfAborted(signal);
+    const action = args && args.action;
+    if (action !== 'accept' && action !== 'dismiss') {
+      throw new Error('action must be "accept" or "dismiss"');
+    }
+    const info = pendingDialogInfo();
+    if (!info || !pendingDialog) {
+      throw new Error('No dialog is currently open');
+    }
+    const current = pendingDialog;
+    pendingDialog = null;
+    const promptText = args.promptText !== undefined ? String(args.promptText) : undefined;
+    try {
+      await withAbort(
+        action === 'accept' ? current.dialog.accept(promptText) : current.dialog.dismiss(),
+        signal
+      );
+    } catch (error) {
+      if (!/already handled/i.test(String(error && error.message))) {
+        throw error;
+      }
+    }
+    if (current.actionPromise) {
+      // The paused action resumes now; report the page once it settles, within a budget.
+      await withAbort(withBudget(current.actionPromise, RTT_BUDGET_MS * 2, undefined), signal);
+    }
+    const nextDialog = pendingDialogInfo();
+    const url = safePageUrl(page);
+    const title = !nextDialog && page && !page.isClosed() ? await titleOf(page, signal) : { title: '', unresponsive: false };
+    return {
+      handled: action === 'accept' ? 'accepted' : 'dismissed',
+      type: current.type,
+      message: current.message,
+      url,
+      title: title.title,
+      unresponsive: title.unresponsive,
+      nextDialog,
+    };
+  }
+
+  function getLogs(args = {}, signal) {
+    throwIfAborted(signal);
+    const validTypes = new Set(['console', 'pageerror', 'network']);
+    let types = null;
+    if (args.types !== undefined) {
+      if (!Array.isArray(args.types) || args.types.some((t) => !validTypes.has(t))) {
+        throw new Error('types must be an array containing only "console", "pageerror", or "network"');
+      }
+      types = new Set(args.types);
+    }
+    const limit = args.limit ?? 50;
+    if (!Number.isInteger(limit) || limit < 0) {
+      throw new Error('limit must be a non-negative integer');
+    }
+    const matched = types ? logEntries.filter((entry) => types.has(entry.kind)) : logEntries.slice();
+    const entries = limit === 0 ? [] : matched.slice(-limit);
+    if (args.clear) {
+      if (types) {
+        for (let i = logEntries.length - 1; i >= 0; i--) {
+          if (types.has(logEntries[i].kind)) logEntries.splice(i, 1);
+        }
+      } else {
+        logEntries.length = 0;
+      }
+    }
+    return {
+      entries,
+      totalMatched: matched.length,
+      cleared: Boolean(args.clear),
+      remaining: logEntries.length,
+    };
+  }
+
+  return {
+    ensurePage,
+    openNewPage,
+    status,
+    attach,
+    tabs,
+    recoverWedgedPage,
+    disconnect,
+    assertNoPendingDialog,
+    runAction,
+    handleDialog,
+    getLogs,
+  };
 }
