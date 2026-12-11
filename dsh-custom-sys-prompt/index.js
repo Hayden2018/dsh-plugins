@@ -11,10 +11,9 @@
  * contributes before the user edits anything.
  *
  * The plugin also publishes the `custom_system_prompt` prompt variable. The
- * bundled modes' gates render that variable as their whole system prompt, so a
- * gated mode reads the live composition and config at assembly time instead of
- * relying on the creation-time section capture. Agent and Chat both use
- * it, each resolving its own per-preset entry.
+ * bundled Agent mode's gate renders that variable as its whole system prompt,
+ * so the gated mode reads the live composition and config at assembly time
+ * instead of relying on the creation-time section capture.
  *
  * The variable name is written literally here and in `gate.js` rather than
  * imported: a live profile re-imports edited plugin modules individually, so a

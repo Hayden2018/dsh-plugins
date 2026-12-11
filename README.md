@@ -16,7 +16,7 @@ An installation-wide, persistent knowledge graph backed by Node's built-in `node
 
 ### `dsh-custom-sys-prompt`
 
-A Web UI settings panel and Host prompt injector for customizing system prompts per agent mode (preset). It previews any mode's assembled system prompt read-only on the Host without spawning a session, and lets you append custom mode-specific instructions (or sync them across all modes) that are automatically attached to new and resumed sessions. The bundle also ships two gated modes: **Agent** (`custom`), a copy of the shipped Standard composition with no base system prompt, and **Chat** (`chat`), a deliberately small composition limited to `web_search`, `web_fetch`, the `kg_*` tools, and `generate_image` for chat-style research and image generation. Both modes render the editor's text as the `custom_system_prompt` prompt variable through the gate (`dsh-custom-sys-prompt/gate`), so each mode follows the live config and composition rather than a creation-time capture. With no editor text the request carries no system prompt, and with text that text is the entire system prompt. `AGENTS.md` and the runtime-context reminder still arrive as user-role messages.
+A Web UI settings panel and Host prompt injector for customizing system prompts per agent mode (preset). It previews any mode's assembled system prompt read-only on the Host without spawning a session, and lets you append custom mode-specific instructions (or sync them across all modes) that are automatically attached to new and resumed sessions. The bundle also ships a gated modes: **Agent** (`custom`), a copy of the built-in Standard mode but with no base system prompt. 
 
 ### `dsh-gemini-image`
 
