@@ -1408,18 +1408,33 @@ export function GraphPanel({ t, theme, sessionId }) {
       .edges()
       .map((edge) => edge.id())
       .sort();
-    const sameTopology =
+    const sameNodes =
       nodeIds.length === currentNodes.length &&
+      nodeIds.every((id, index) => id === currentNodes[index]);
+    const sameEdges =
       edgeIds.length === currentEdges.length &&
-      nodeIds.every((id, index) => id === currentNodes[index]) &&
-      edgeIds.every((id, index) => id === currentEdges[index]);
+      edgeIds.every((id, index) => id === currentEdges[index]) &&
+      edges.every((definition) => {
+        const existing = cy.getElementById(definition.data.id);
+        return (
+          existing.nonempty() &&
+          existing.source().id() === definition.data.source &&
+          existing.target().id() === definition.data.target
+        );
+      });
 
-    if (sameTopology) {
-      // An edit changes data, not structure: update in place so the viewport
-      // and node positions do not jump.
+    if (sameNodes) {
+      // Existing nodes keep their positions and viewport; update node data in
+      // place and replace edges whenever edge identities or endpoints changed
+      // (Cytoscape ignores source/target changes passed to `.data()`).
       cy.batch(() => {
         for (const definition of nodes) cy.getElementById(definition.data.id).data(definition.data);
-        for (const definition of edges) cy.getElementById(definition.data.id).data(definition.data);
+        if (sameEdges) {
+          for (const definition of edges) cy.getElementById(definition.data.id).data(definition.data);
+        } else {
+          cy.edges().remove();
+          cy.add(edges);
+        }
       });
       return;
     }

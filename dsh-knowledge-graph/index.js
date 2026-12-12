@@ -242,7 +242,7 @@ function graphSnapshot(store, limits) {
     if (!keep.has(edge.from_id) || !keep.has(edge.to_id)) continue;
     if (edges.length >= limits.maxGraphEdges) break;
     edges.push({
-      id: `${edgePrefix}${edges.length}`,
+      id: `${edgePrefix}${encodeURIComponent(edge.from_id)}/${encodeURIComponent(edge.relation)}/${encodeURIComponent(edge.to_id)}`,
       source: edge.from_id,
       target: edge.to_id,
       relation: edge.relation,
