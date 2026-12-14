@@ -12,7 +12,6 @@
 import z from '@deepseek-ai/schemastery';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { migrateLegacyGraph } from './lib/migrate.js';
 import { GraphStore } from './lib/store.js';
 import { createTools } from './lib/tools.js';
 import { GraphError } from './lib/types.js';
@@ -92,25 +91,16 @@ function resolveHome(ctx) {
  * Resolve the directory this plugin owns.
  * @param ctx - host plugin context.
  * @param config - resolved plugin Config.
- * @returns the directory, its source, and the home used for the default.
+ * @returns the absolute directory holding `graph.sqlite`.
  */
 function resolveDataDir(ctx, config) {
   const profile = ctx.get('profileContext')?.dir;
   const base = typeof profile === 'string' && profile.length > 0 ? profile : process.cwd();
   const configured = typeof config?.dataDir === 'string' ? config.dataDir.trim() : '';
-  if (configured.length > 0) {
-    return {
-      dir: isAbsolute(configured) ? configured : resolve(base, configured),
-      source: 'config',
-      home: null,
-    };
-  }
+  if (configured.length > 0) return isAbsolute(configured) ? configured : resolve(base, configured);
   const fromEnv = (process.env.DSH_KNOWLEDGE_GRAPH_DIR ?? '').trim();
-  if (fromEnv.length > 0) {
-    return { dir: isAbsolute(fromEnv) ? fromEnv : resolve(fromEnv), source: 'env', home: null };
-  }
-  const home = resolveHome(ctx);
-  return { dir: join(home, 'knowledge-graph'), source: 'default', home };
+  if (fromEnv.length > 0) return isAbsolute(fromEnv) ? fromEnv : resolve(fromEnv);
+  return join(resolveHome(ctx), 'knowledge-graph');
 }
 
 /**
@@ -838,20 +828,7 @@ export function apply(ctx, config) {
     maxGraphNodes: limit(config?.maxGraphNodes, 2_000, 1, 10_000),
     maxGraphEdges: limit(config?.maxGraphEdges, 8_000, 1, 50_000),
   };
-  const location = resolveDataDir(ctx, config);
-  if (location.source === 'default') {
-    try {
-      migrateLegacyGraph({
-        dataDir: location.dir,
-        home: location.home,
-        profileDir: ctx.get('profileContext')?.dir,
-        logger: ctx.logger,
-      });
-    } catch (error) {
-      ctx.logger?.warn?.(`knowledge-graph: legacy data migration failed: ${error.message}`);
-    }
-  }
-  const store = new GraphStore({ dataDir: location.dir, limits });
+  const store = new GraphStore({ dataDir: resolveDataDir(ctx, config), limits });
 
   try {
     store.init();
