@@ -5,8 +5,6 @@
 
 Browser automation for DSH (DeepSeek Harness): a set of `browser_*` tools that use Playwright to open pages, inspect and interact with them, and take screenshots.
 
-> Compatibility: exercised with [dsh 0.2.0-rc.2](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.0-rc.2). The plugin declares `@deepseek-ai/dsh: ^0.2.0-rc.2` in both `peerDependencies` and `engines.dsh`. DSH's plugin compatibility gate rejects an incompatible peer range; update the plugin's declared range when targeting a newer DSH line. The optional peer avoids an unmet-peer warning when the profile supplies DSH itself; it does not bypass the compatibility gate.
-
 - Uses `playwright-core` in the host process; no external bridge service is required.
 - Launches a browser on first use and closes a plugin-launched browser when the plugin unloads.
 - Can attach to an already-running Chrome or Edge over CDP, reusing its login state, cookies, extensions, and tabs.
