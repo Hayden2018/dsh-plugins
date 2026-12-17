@@ -6,7 +6,7 @@
   "description": "Per-mode system-prompt additions with a settings preview, bundled with the Agent mode.",
   "engines": {
     "node": ">=22.19.0",
-    "dsh": ">=0.2.3-alpha.2"
+    "dsh": ">=0.3.0-rc.4"
   },
   "main": "./index.js",
   "scripts": {
