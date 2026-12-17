@@ -111,10 +111,16 @@ window.__ModuleLoader__.load({
 
     /** Style hook: the document header's own controls are 28px icon buttons. */
     const CSS = [
+      // The host's external-action row already separates this slot from the
+      // native toolbar: by 8px in a preview and 7px on the files page. It
+      // has no internal gap of its own, so give entries the same spacing and
+      // keep our controls margin-free, flush with the host's right-hand edge.
+      'div:has(>[data-textpreview-tool="reload"])>div:has(>[data-slot="sidebar.right.tab.document.actions"]){column-gap:8px}',
+      'div:has(>[data-files-reload])>div:has(>[data-slot="sidebar.right.tab.files.actions"]){column-gap:7px}',
       // Download related buttons
       '.dfd-tool{box-sizing:border-box;width:28px;height:28px;flex:none;display:inline-flex;align-items:center;justify-content:center;',
       'padding:0;border:0;border-radius:var(--dsw-radius-sm,6px);background:transparent;color:var(--dsw-alias-label-secondary);',
-      'cursor:pointer;text-decoration:none;margin-right:6px}',
+      'cursor:pointer;text-decoration:none}',
       '.dfd-tool:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}',
       '.dfd-empty{box-sizing:border-box;min-height:32px;display:inline-flex;align-items:center;gap:6px;padding:0 14px;',
       'border:1px solid var(--dsw-alias-border-l3,rgba(0,0,0,.12));border-radius:var(--dsw-radius-md,8px);',
@@ -125,7 +131,7 @@ window.__ModuleLoader__.load({
       // The upload control lives beside the workspace directory opener in
       // the files page's header, so it keeps that row's 28px hit target and
       // draws its percentage as a ring in the same square.
-      '.dfu-root{display:inline-flex;flex:none;align-items:center;margin-right:6px}',
+      '.dfu-root{display:inline-flex;flex:none;align-items:center}',
       '.dfu-tool{position:relative;box-sizing:border-box;width:28px;height:28px;flex:none;display:inline-flex;align-items:center;',
       'justify-content:center;padding:0;border:0;border-radius:var(--dsw-radius-sm,6px);background:transparent;',
       'color:var(--dsw-alias-label-secondary);cursor:pointer}',
