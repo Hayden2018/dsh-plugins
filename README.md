@@ -8,7 +8,7 @@ This repository is a personal collection of seven plugins designed for **DeepSee
 
 ### `dsh-playwright`
 
-A major rewrite of [`whklwhkl/dsh-playwright`](https://github.com/whklwhkl/dsh-playwright) providing browser automation for DeepSeek Harness powered directly by `playwright-core` in the Host process, with no external bridge service required. It provides a suite of `browser_*` tools for navigating pages, clicking and filling elements, evaluating JavaScript, extracting raw text or HTML, managing tabs, and capturing screenshots. Beyond launching an isolated Chromium instance on demand, it can attach at runtime over CDP to an already-running Chrome or Edge browser—reusing your active logins, cookies, extensions, and open tabs without restarting the harness.
+A major rewrite of [`whklwhkl/dsh-playwright`](https://github.com/whklwhkl/dsh-playwright) providing browser automation for DeepSeek Harness powered directly by `playwright-core` in the Host process, with no external bridge service required. It provides a suite of browser tools for navigating pages, clicking and filling elements, evaluating JavaScript, extracting raw text or HTML, managing tabs, and capturing screenshots. Beyond launching an isolated Chromium instance on demand, it can attach at runtime over CDP to an already-running Chrome or Edge browser—reusing your active logins, cookies, and extensions.
 
 ### `dsh-knowledge-graph`
 
@@ -20,7 +20,7 @@ A Web UI settings panel and Host prompt injector for customizing system prompts 
 
 ### `dsh-gemini-image`
 
-Adds one model-facing `generate_image` tool for generating and editing images with Google's **Gemini Nano Banana 2.1** model, using the `GOOGLE_API_KEY` credential the profile already stores for its Google chat provider (configurable through the plugin's `credentialRef`). A call takes a prompt, one of 14 aspect ratios, `1K` or `2K` output, and up to four reference images for character or product consistency or to edit an existing image. The JPEG is written to the package's `generated/` folder and attached to the transcript so a vision-capable model sees it. To keep context predictable, only the newest generated image stays in context by default—older images become placeholder text in later requests while their files remain on disk—and a plugin setting can keep every generated image instead.
+Adds one model-facing `generate_image` tool for generating and editing images with Google's **Gemini Nano Banana 2.1** model, using the `GOOGLE_API_KEY` credential the profile already stores for its Google chat provider (configurable through the plugin's `credentialRef`). A call takes a prompt, one of 14 aspect ratios, `1K` or `2K` output, and up to four reference images for consistency or to edit an existing image. The JPEG is written to the package's `generated/` folder and attached to the transcript so a vision-capable model sees it. To keep context predictable, only the newest generated image stays in context by default, older images become placeholder text in later requests while their files remain on disk.
 
 ### `dsh-file-io`
 
