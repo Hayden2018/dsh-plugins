@@ -1,7 +1,7 @@
 {
   "name": "playwright-browser",
-  "version": "0.6.0",
-  "description": "Playwright browser automation tools for DSH: open pages, snapshot, click, type, fill, select, upload, extract, screenshot, and inspect logs.",
+  "version": "1.0.0",
+  "description": "High-efficiency 5-tool Playwright browser automation for DSH: navigate, batched actions with adaptive settle and diff snapshots, multi-signal inspect, sandboxed programmatic runner, and tracked-tab CDP session management.",
   "type": "module",
   "files": [
     "lib/",

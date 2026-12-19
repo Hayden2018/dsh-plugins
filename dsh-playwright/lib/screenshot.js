@@ -84,10 +84,10 @@ export async function captureScreenshot(ctx, page, args, signal, locator = null)
     await pruneAutoShots();
   }
   const image = await inlineImage(ctx, abs, data, signal);
-  return image ? { path: abs, image } : { path: abs };
+  return { path: abs, bytes: data.byteLength, ...(image ? { image } : {}) };
 }
 
-function scaledNote(image) {
+export function scaledNote(image) {
   const orig = image && image.originalDimensions;
   if (!orig || !image.width || !image.height) return '';
   const x = (orig.width / image.width).toFixed(2);
@@ -95,40 +95,41 @@ function scaledNote(image) {
   return ` (downscaled from ${orig.width}x${orig.height} px; multiply coordinates by ${x === y ? x : `x ${x}, y ${y}`} to locate features in the original file)`;
 }
 
-// The screenshot alone has structured output so the path and image can coexist.
-export const SHOT_OUTPUT = {
+export const IMAGE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    attachmentId: { type: 'string' },
+    mediaType: {
+      type: 'string',
+      enum: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
+    },
+    bytes: { type: 'integer' },
+    width: { type: 'integer' },
+    height: { type: 'integer' },
+    name: { type: 'string' },
+    originalDimensions: {
+      type: 'object',
+      additionalProperties: false,
+      properties: { width: { type: 'integer' }, height: { type: 'integer' } },
+      required: ['width', 'height'],
+    },
+  },
+  required: ['attachmentId', 'mediaType', 'bytes', 'width', 'height'],
+};
+
+export const OBSERVATION_OUTPUT = {
   schema: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      path: { type: 'string' },
-      image: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          attachmentId: { type: 'string' },
-          mediaType: {
-            type: 'string',
-            enum: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
-          },
-          bytes: { type: 'integer' },
-          width: { type: 'integer' },
-          height: { type: 'integer' },
-          name: { type: 'string' },
-          originalDimensions: {
-            type: 'object',
-            additionalProperties: false,
-            properties: { width: { type: 'integer' }, height: { type: 'integer' } },
-            required: ['width', 'height'],
-          },
-        },
-        required: ['attachmentId', 'mediaType', 'bytes', 'width', 'height'],
-      },
+      text: { type: 'string' },
+      image: IMAGE_SCHEMA,
     },
-    required: ['path'],
+    required: ['text'],
   },
   render: (_args, value) => {
-    const blocks = [{ type: 'text', text: `Screenshot saved: ${value.path}${scaledNote(value.image)}` }];
+    const blocks = [{ type: 'text', text: String(value.text || '') }];
     if (value.image) blocks.push({ type: 'image', attachment: { ...value.image } });
     return blocks;
   },

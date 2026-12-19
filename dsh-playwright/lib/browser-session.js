@@ -6,6 +6,7 @@ import {
   CHROMIUM_PATH,
   CLOSE_BUDGET_MS,
   CONNECT_TIMEOUT_MS,
+  DEFAULT_IDLE_DISCONNECT_MS,
   MAX_LOG_ENTRIES,
   MAX_LOG_TEXT_CHARS,
   RTT_BUDGET_MS,
@@ -34,7 +35,12 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
   let attachedEndpoint = null;
   let endpointOverride;
   let generation = 0;
+  let idleTimer = null;
+
   const matchedHints = new WeakMap();
+  const snapshotCache = new WeakMap();
+  const pendingRequests = new WeakMap();
+  const agentOpenedPages = new Set();
   const approvalHelpers = new Set();
   const instrumentedPages = new WeakSet();
   const instrumentedContexts = new WeakSet();
@@ -44,6 +50,19 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
   let pendingDialog = null;
   let activeAction = null;
   let dialogBoundPage = null;
+
+  function touchIdleTimer() {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    if (DEFAULT_IDLE_DISCONNECT_MS > 0 && browser && browser.isConnected()) {
+      idleTimer = setTimeout(() => {
+        void disconnect({ closeOpenedTabs: false }).catch(() => {});
+      }, DEFAULT_IDLE_DISCONNECT_MS);
+      if (idleTimer.unref) idleTimer.unref();
+    }
+  }
 
   function pushLog(entry) {
     const capped = { ...entry };
@@ -60,10 +79,19 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
     }
   }
 
+  function adjustPending(targetPage, delta) {
+    const cur = pendingRequests.get(targetPage) || 0;
+    pendingRequests.set(targetPage, Math.max(0, cur + delta));
+  }
+
+  function getPendingRequests(targetPage) {
+    return pendingRequests.get(targetPage) || 0;
+  }
+
   /**
    * A dialog never blocks the tool call that triggered it: an explicit policy
    * settles it in place, an alert is accepted, and any other dialog becomes the
-   * pending dialog that pauses the action until browser_dialog resolves it.
+   * pending dialog that pauses the action until browser_act({ op: "dialog" }) resolves it.
    */
   function onDialog(dialog) {
     const type = dialog.type();
@@ -129,6 +157,34 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
   function attachPageListeners(targetPage) {
     if (!targetPage || instrumentedPages.has(targetPage)) return;
     instrumentedPages.add(targetPage);
+    pendingRequests.set(targetPage, 0);
+
+    targetPage.on('request', (req) => {
+      const type = req.resourceType();
+      if (type === 'xhr' || type === 'fetch' || type === 'document') {
+        adjustPending(targetPage, 1);
+      }
+    });
+    targetPage.on('requestfinished', (req) => {
+      const type = req.resourceType();
+      if (type === 'xhr' || type === 'fetch' || type === 'document') {
+        adjustPending(targetPage, -1);
+      }
+    });
+    targetPage.on('requestfailed', (req) => {
+      const type = req.resourceType();
+      if (type === 'xhr' || type === 'fetch' || type === 'document') {
+        adjustPending(targetPage, -1);
+      }
+      const failure = req.failure();
+      pushLog({
+        kind: 'network',
+        level: 'error',
+        method: req.method(),
+        url: req.url(),
+        failure: failure && failure.errorText ? failure.errorText : 'failed',
+      });
+    });
     targetPage.on('console', (msg) => {
       pushLog({
         kind: 'console',
@@ -145,16 +201,6 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
         url: safePageUrl(targetPage),
       });
     });
-    targetPage.on('requestfailed', (req) => {
-      const failure = req.failure();
-      pushLog({
-        kind: 'network',
-        level: 'error',
-        method: req.method(),
-        url: req.url(),
-        failure: failure && failure.errorText ? failure.errorText : 'failed',
-      });
-    });
     targetPage.on('response', (res) => {
       const status = res.status();
       if (status >= 400) {
@@ -169,6 +215,9 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
       }
     });
     targetPage.on('close', () => {
+      agentOpenedPages.delete(targetPage);
+      snapshotCache.delete(targetPage);
+      pendingRequests.delete(targetPage);
       if (pendingDialog && pendingDialog.page === targetPage) {
         pendingDialog = null;
       }
@@ -238,7 +287,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
     const info = pendingDialogInfo();
     if (!info) return;
     throw new Error(
-      `A ${info.type} dialog is open ("${info.message}"). Call browser_dialog({ action: "accept" | "dismiss" }) before running other page actions.`
+      `A ${info.type} dialog is open ("${info.message}"). Resolve it via browser_act({ op: "dialog", action: "accept" | "dismiss" }) before running other page actions.`
     );
   }
 
@@ -260,20 +309,21 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
     return ++generation;
   }
 
-  async function connectCandidate(candidate, signal, token) {
+  async function connectCandidate(candidate, signal, token, timeoutMs) {
+    const effectiveTimeout = timeoutMs > 0 ? timeoutMs : CONNECT_TIMEOUT_MS;
     const stop = startChromeAutoApprove(candidate, {
       enabled: () => token === generation && autoApprove(),
       signal,
-      timeoutMs: CONNECT_TIMEOUT_MS,
+      timeoutMs: effectiveTimeout,
       onError: onAutoApproveError,
     });
     approvalHelpers.add(stop);
     try {
       return await acquire(
-        () => chromium.connectOverCDP(candidate, { timeout: CONNECT_TIMEOUT_MS }),
+        () => chromium.connectOverCDP(candidate, { timeout: effectiveTimeout }),
         signal,
         token,
-        closeBrowserBounded
+        closeResourceBounded
       );
     } finally {
       stop();
@@ -286,6 +336,10 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
   }
 
   function clearState() {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
     const previous = { browser, mode };
     syncDialogListener(null);
     if (pendingDialog) {
@@ -294,6 +348,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
       Promise.resolve(dangling.dialog.dismiss()).catch(() => {});
     }
     logEntries.length = 0;
+    agentOpenedPages.clear();
     browser = null;
     page = null;
     context = null;
@@ -320,7 +375,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
     };
   }
 
-  async function closeBrowserBounded(target, signal) {
+  async function closeResourceBounded(target, signal) {
     if (!target) return;
     const closing = Promise.resolve()
       .then(() => target.close())
@@ -330,54 +385,26 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
     else await bounded;
   }
 
-  async function closePageBounded(target) {
+  async function bringToFrontBounded(target, signal) {
     if (!target) return;
-    await withBudget(
-      Promise.resolve()
-        .then(() => target.close())
-        .catch(() => undefined),
-      CLOSE_BUDGET_MS,
-      undefined
+    await withAbort(
+      withBudget(
+        Promise.resolve().then(() => target.bringToFront()),
+        RTT_BUDGET_MS * 2,
+        undefined
+      ),
+      signal
     );
   }
 
-  async function closeContextBounded(target) {
-    if (!target) return;
-    await withBudget(
-      Promise.resolve()
-        .then(() => target.close())
-        .catch(() => undefined),
-      CLOSE_BUDGET_MS,
-      undefined
-    );
-  }
-
-  async function rollbackBrowser(target, signal, token) {
+  async function rollbackResource(target, signal, token) {
     if (!target) return;
     if ((signal && signal.aborted) || token !== generation) {
       // Cleanup continues safely in the background, while the cancelled/stale call settles now.
-      void closeBrowserBounded(target);
+      void closeResourceBounded(target);
       return;
     }
-    const cleanup = closeBrowserBounded(target);
-    if (signal) {
-      try {
-        await withAbort(cleanup, signal);
-      } catch {
-        // Preserve the original setup error; the bounded cleanup continues in the background.
-      }
-    } else {
-      await cleanup;
-    }
-  }
-
-  async function rollbackContext(target, signal, token) {
-    if (!target) return;
-    if ((signal && signal.aborted) || token !== generation) {
-      void closeContextBounded(target);
-      return;
-    }
-    const cleanup = closeContextBounded(target);
+    const cleanup = closeResourceBounded(target);
     if (signal) {
       try {
         await withAbort(cleanup, signal);
@@ -455,22 +482,23 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
     return pool[pool.length - 1];
   }
 
-  async function createPage(targetContext, signal, token) {
+  async function createPage(targetContext, signal, token, trackAsAgent = false) {
     // Pages the plugin creates are not popups of the action that is running.
     internalPageCreates++;
     let created;
     try {
-      created = await acquire(() => targetContext.newPage(), signal, token, closePageBounded);
+      created = await acquire(() => targetContext.newPage(), signal, token, closeResourceBounded);
     } finally {
       internalPageCreates--;
     }
     try {
       assertCurrent(token, signal);
       attachPageListeners(created);
+      if (trackAsAgent) agentOpenedPages.add(created);
       return created;
     } catch (error) {
       // The page exists but must never escape a stale setup; do not delay abort settlement.
-      void closePageBounded(created);
+      void closeResourceBounded(created);
       throw error;
     }
   }
@@ -479,7 +507,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
     try {
       assertCurrent(token, signal);
     } catch (error) {
-      void closePageBounded(created);
+      void closeResourceBounded(created);
       throw error;
     }
     return setCurrentPage(created);
@@ -500,7 +528,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
 
     let localBrowser;
     try {
-      localBrowser = await acquire(() => chromium.launch(launchOptions), signal, token, closeBrowserBounded);
+      localBrowser = await acquire(() => chromium.launch(launchOptions), signal, token, closeResourceBounded);
       assertCurrent(token, signal);
       const localContext = await acquire(
         () =>
@@ -510,9 +538,9 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
           }),
         signal,
         token,
-        closeContextBounded
+        closeResourceBounded
       );
-      const localPage = await createPage(localContext, signal, token);
+      const localPage = await createPage(localContext, signal, token, true);
       assertCurrent(token, signal);
       browser = localBrowser;
       context = localContext;
@@ -520,14 +548,15 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
       setCurrentPage(localPage);
       mode = 'launched';
       attachedEndpoint = null;
+      touchIdleTimer();
       return localPage;
     } catch (error) {
-      await rollbackBrowser(localBrowser, signal, token);
+      await rollbackResource(localBrowser, signal, token);
       throw error;
     }
   }
 
-  async function attachBrowser(endpoint, hint, strict, signal, token) {
+  async function attachBrowser(endpoint, hint, strict, signal, token, timeoutMs) {
     const candidates = cdpCandidates(endpoint);
     if (!candidates.length) {
       throw new Error(
@@ -539,7 +568,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
       assertCurrent(token, signal);
       let localBrowser;
       try {
-        localBrowser = await connectCandidate(candidate, signal, token);
+        localBrowser = await connectCandidate(candidate, signal, token, timeoutMs);
       } catch (error) {
         assertCurrent(token, signal);
         const { blob, stopRetrying } = await diagnoseEndpoint(candidate, error, signal);
@@ -556,7 +585,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
         localContext = localBrowser.contexts()[0] || null;
         if (!localContext) {
           try {
-            localContext = await acquire(() => localBrowser.newContext(), signal, token, closeContextBounded);
+            localContext = await acquire(() => localBrowser.newContext(), signal, token, closeResourceBounded);
             ownsContext = true;
           } catch {
             assertCurrent(token, signal);
@@ -564,7 +593,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
           }
         }
         if (!localContext) {
-          await rollbackBrowser(localBrowser, signal, token);
+          await rollbackResource(localBrowser, signal, token);
           assertCurrent(token, signal);
           tried.push(`${candidate}:\nconnected but no browser context`);
           continue;
@@ -577,22 +606,49 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
         setCurrentPage(localPage);
         mode = 'attached';
         attachedEndpoint = candidate;
+        touchIdleTimer();
         return localPage;
       } catch (error) {
-        if (ownsContext) await rollbackContext(localContext, signal, token);
-        await rollbackBrowser(localBrowser, signal, token);
+        if (ownsContext) await rollbackResource(localContext, signal, token);
+        await rollbackResource(localBrowser, signal, token);
         throw error;
       }
     }
     throw new Error(`CDP attach failed (tried ${tried.length} endpoint(s)):\n${tried.join('\n')}`);
   }
 
+  /**
+   * Ensure the session matches a requested mode ("current" | "headless" | "chrome" | "msedge" | "auto" | CDP URL).
+   */
+  async function ensureMode(requestedMode, signal, { timeout } = {}) {
+    throwIfAborted(signal);
+    const m = requestedMode ? String(requestedMode).trim() : 'current';
+    if (!m || m === 'current') {
+      return { switched: false, mode };
+    }
+    if (m === 'headless' || m === 'launch' || m === 'local') {
+      if (mode === 'launched' && browser && browser.isConnected()) {
+        return { switched: false, mode };
+      }
+      await attach({ endpoint: 'launch' }, signal);
+      return { switched: true, mode: 'launched' };
+    }
+    const candidates = cdpCandidates(m);
+    if (mode === 'attached' && browser && browser.isConnected() && candidates.includes(attachedEndpoint)) {
+      touchIdleTimer();
+      return { switched: false, mode: 'attached', endpoint: attachedEndpoint };
+    }
+    const res = await attach({ endpoint: m, timeout }, signal);
+    return { switched: true, mode: 'attached', endpoint: res.endpoint };
+  }
+
   async function ensurePage(signal) {
     throwIfAborted(signal);
+    touchIdleTimer();
     if (browser && !browser.isConnected()) {
       const token = nextGeneration();
       const previous = clearState();
-      await closeBrowserBounded(previous.browser, signal);
+      await closeResourceBounded(previous.browser, signal);
       assertCurrent(token, signal);
     }
 
@@ -607,11 +663,11 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
         }
         // An attached browser can legitimately have no tabs. Create one in its existing
         // context rather than reconnecting and prompting for CDP consent again.
-        const created = await createPage(context, signal, token);
+        const created = await createPage(context, signal, token, true);
         return publishPage(created, token, signal);
       }
       if (mode === 'launched') {
-        const created = await createPage(context, signal, token);
+        const created = await createPage(context, signal, token, true);
         return publishPage(created, token, signal);
       }
     }
@@ -619,7 +675,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
     if (browser) {
       const token = nextGeneration();
       const previous = clearState();
-      await closeBrowserBounded(previous.browser, signal);
+      await closeResourceBounded(previous.browser, signal);
       assertCurrent(token, signal);
     }
 
@@ -629,8 +685,38 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
     const attachedPage = await attachBrowser(endpoint, undefined, false, signal, token);
     if (attachedPage) return attachedPage;
     assertCurrent(token, signal);
-    const created = await createPage(context, signal, token);
+    const created = await createPage(context, signal, token, true);
     return publishPage(created, token, signal);
+  }
+
+  function liveAgentOpenedPages() {
+    const live = [];
+    for (const p of agentOpenedPages) {
+      if (p.isClosed()) agentOpenedPages.delete(p);
+      else live.push(p);
+    }
+    return live;
+  }
+
+  function isAttached() {
+    return mode === 'attached' && Boolean(browser && browser.isConnected());
+  }
+
+  function isCurrentPageAgentOwned() {
+    return Boolean(page && !page.isClosed() && agentOpenedPages.has(page));
+  }
+
+  async function closeOpenedTabs(signal) {
+    throwIfAborted(signal);
+    const targets = liveAgentOpenedPages();
+    let closedCount = 0;
+    for (const target of targets) {
+      if (target === page) setCurrentPage(null);
+      agentOpenedPages.delete(target);
+      await closeResourceBounded(target);
+      closedCount++;
+    }
+    return closedCount;
   }
 
   async function status(_args, signal) {
@@ -643,6 +729,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
         endpoint: attachedEndpoint,
         configured,
         needAttach: !!configured,
+        agentOpenedTabs: 0,
       };
     }
     if (!page || page.isClosed()) {
@@ -652,6 +739,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
         mode,
         endpoint: attachedEndpoint,
         tabs: context ? context.pages().filter((candidate) => !candidate.isClosed()).length : 0,
+        agentOpenedTabs: liveAgentOpenedPages().length,
       };
     }
     // A page with an open dialog cannot answer a title read; report the dialog instead.
@@ -666,6 +754,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
       title,
       unresponsive,
       tabs: context ? context.pages().filter((candidate) => !candidate.isClosed()).length : 1,
+      agentOpenedTabs: liveAgentOpenedPages().length,
       pendingDialog: dialogInfo,
       issues: issueCounts(),
     };
@@ -674,11 +763,11 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
   async function attach(args = {}, signal) {
     throwIfAborted(signal);
     const raw = args && args.endpoint !== undefined ? String(args.endpoint).trim() : '';
-    if (raw === 'launch' || raw === 'off' || raw === 'local') {
+    if (raw === 'launch' || raw === 'off' || raw === 'local' || raw === 'headless') {
       const token = nextGeneration();
       endpointOverride = null;
       const previous = clearState();
-      await closeBrowserBounded(previous.browser, signal);
+      await closeResourceBounded(previous.browser, signal);
       assertCurrent(token, signal);
       return { launched: true };
     }
@@ -686,6 +775,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
     const endpoint =
       raw || (mode === 'attached' && attachedEndpoint ? attachedEndpoint : CDP_ENDPOINT || 'auto');
     const hint = args && args.page !== undefined ? String(args.page) : undefined;
+    const timeoutMs = args && args.timeout > 0 ? Number(args.timeout) : undefined;
     const candidates = cdpCandidates(endpoint);
     const same =
       mode === 'attached' && browser && browser.isConnected() && candidates.includes(attachedEndpoint);
@@ -696,24 +786,18 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
       const next = await pickAttachedPage(context, hint, hint !== undefined, signal);
       assertCurrent(token, signal);
       if (next) {
-        await withAbort(
-          withBudget(
-            Promise.resolve().then(() => next.bringToFront()),
-            RTT_BUDGET_MS * 2,
-            undefined
-          ),
-          signal
-        );
+        await bringToFrontBounded(next, signal);
         assertCurrent(token, signal);
         setCurrentPage(next);
       } else {
         setCurrentPage(null);
       }
+      touchIdleTimer();
     } else {
       const previous = clearState();
-      await closeBrowserBounded(previous.browser, signal);
+      await closeResourceBounded(previous.browser, signal);
       assertCurrent(token, signal);
-      await attachBrowser(endpoint, hint, hint !== undefined, signal, token);
+      await attachBrowser(endpoint, hint, hint !== undefined, signal, token, timeoutMs);
     }
 
     const activePage = page;
@@ -741,7 +825,14 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
       throw new Error('url must be a non-empty URL or title substring');
     }
     if (hasIndex && hasUrl) throw new Error('pass either index or url, not both');
-    if (args.close && !hasIndex && !hasUrl) throw new Error('close:true requires index or url');
+
+    if (args.agentOpened && args.close) {
+      const closedCount = await closeOpenedTabs(signal);
+      return { closed: true, closedCount };
+    }
+    if (args.close && !hasIndex && !hasUrl) {
+      throw new Error('close requires index, url, or agentOpened:true');
+    }
 
     await ensurePage(signal);
     throwIfAborted(signal);
@@ -776,6 +867,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
       }
       if (args.close) {
         if (target === page) setCurrentPage(null);
+        agentOpenedPages.delete(target);
         let closeError = null;
         const outcome = await withAbort(
           withBudget(
@@ -793,22 +885,14 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
           ),
           signal
         );
-        if (outcome === 'closed') return { text: null, closed: true };
-        if (outcome === 'timeout') return { text: null, closeTimedOut: true };
+        if (outcome === 'closed') return { closed: true, closedCount: 1 };
+        if (outcome === 'timeout') return { closeTimedOut: true };
         return {
-          text: null,
           closeFailed: closeError ? String(closeError.message || closeError) : 'unknown',
         };
       }
       setCurrentPage(target);
-      await withAbort(
-        withBudget(
-          Promise.resolve().then(() => page.bringToFront()),
-          RTT_BUDGET_MS * 2,
-          undefined
-        ),
-        signal
-      );
+      await bringToFrontBounded(page, signal);
       const { title, unresponsive: stuck } = await titleOf(page, signal);
       return { switched: true, url: page.url(), title, unresponsive: stuck };
     }
@@ -821,6 +905,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
       title: titled[index].title,
       unresponsive: titled[index].unresponsive,
       current: candidate === page,
+      agentOpened: agentOpenedPages.has(candidate),
     }));
     return { tabs: rows };
   }
@@ -829,63 +914,50 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
     throwIfAborted(signal);
     if (mode === 'attached' && context) {
       const token = generation;
-      const next = await createPage(context, signal, token);
+      const next = await createPage(context, signal, token, true);
       try {
-        await withAbort(
-          withBudget(
-            Promise.resolve().then(() => next.bringToFront()),
-            RTT_BUDGET_MS * 2,
-            undefined
-          ),
-          signal
-        );
+        await bringToFrontBounded(next, signal);
         assertCurrent(token, signal);
         setCurrentPage(next);
       } catch (error) {
         // A cancelled bringToFront must not wait for a stuck page's close budget.
-        void closePageBounded(next);
+        void closeResourceBounded(next);
         throw error;
       }
       return;
     }
     if (target === page) setCurrentPage(null);
-    await withAbort(
-      withBudget(
-        Promise.resolve().then(() => target.close()),
-        CLOSE_BUDGET_MS,
-        undefined
-      ),
-      signal
-    );
+    await closeResourceBounded(target);
   }
 
-  async function disconnect(signal) {
+  async function disconnect(opts = {}, signal) {
     throwIfAborted(signal);
+    const shouldCloseOpened =
+      opts && typeof opts === 'object' && opts.closeOpenedTabs !== undefined
+        ? Boolean(opts.closeOpenedTabs)
+        : mode === 'attached';
+    let closedTabs = 0;
+    if (shouldCloseOpened && mode === 'attached' && browser && browser.isConnected()) {
+      closedTabs = await closeOpenedTabs(signal);
+    }
     nextGeneration();
     const previous = clearState();
-    await closeBrowserBounded(previous.browser, signal);
-    return previous.mode;
+    await closeResourceBounded(previous.browser, signal);
+    return { detached: previous.mode === 'attached', previousMode: previous.mode, closedTabs };
   }
 
-  /** Open and select a fresh tab in the current browser, leaving existing tabs alone. */
+  /** Open and select a fresh tracked tab in the current browser, leaving existing tabs alone. */
   async function openNewPage(signal) {
     assertNoPendingDialog();
     await ensurePage(signal);
     throwIfAborted(signal);
     const token = generation;
-    const created = await createPage(context, signal, token);
+    const created = await createPage(context, signal, token, true);
     try {
-      await withAbort(
-        withBudget(
-          Promise.resolve().then(() => created.bringToFront()),
-          RTT_BUDGET_MS * 2,
-          undefined
-        ),
-        signal
-      );
+      await bringToFrontBounded(created, signal);
       return await publishPage(created, token, signal);
     } catch (error) {
-      void closePageBounded(created);
+      void closeResourceBounded(created);
       throw error;
     }
   }
@@ -901,6 +973,7 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
       throw new Error('dialog must be "accept" or "dismiss"');
     }
     assertNoPendingDialog();
+    touchIdleTimer();
 
     let resolvePaused;
     const pausedPromise = new Promise((resolve) => {
@@ -910,17 +983,22 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
     const popupPromise = new Promise((resolve) => {
       resolvePopup = resolve;
     });
+    let paused = false;
     const action = {
       dialogPolicy: dialogPolicy || null,
       promptText: options.promptText,
       dialogs: [],
       openedPages: [],
-      onDialogPaused: (entry) => resolvePaused({ paused: true, entry }),
+      onDialogPaused: (entry) => {
+        paused = true;
+        resolvePaused({ paused: true, entry });
+      },
       onPopup: (newPage) => resolvePopup(newPage),
     };
     activeAction = action;
 
-    const work = Promise.resolve().then(() => fn());
+    const actionCtx = { isPaused: () => paused };
+    const work = Promise.resolve().then(() => fn(actionCtx));
     try {
       const outcome = await Promise.race([
         work.then((result) => ({ paused: false, result })),
@@ -985,7 +1063,8 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
     }
     const nextDialog = pendingDialogInfo();
     const url = safePageUrl(page);
-    const title = !nextDialog && page && !page.isClosed() ? await titleOf(page, signal) : { title: '', unresponsive: false };
+    const title =
+      !nextDialog && page && !page.isClosed() ? await titleOf(page, signal) : { title: '', unresponsive: false };
     return {
       handled: action === 'accept' ? 'accepted' : 'dismissed',
       type: current.type,
@@ -1030,12 +1109,29 @@ export function createBrowserSession({ autoApprove = () => false, onAutoApproveE
     };
   }
 
+  function getCachedSnapshot(targetPage) {
+    return snapshotCache.get(targetPage) || null;
+  }
+
+  function setCachedSnapshot(targetPage, entry) {
+    if (targetPage && !targetPage.isClosed()) {
+      snapshotCache.set(targetPage, entry);
+    }
+  }
+
   return {
+    ensureMode,
     ensurePage,
     openNewPage,
     status,
     attach,
     tabs,
+    closeOpenedTabs,
+    isAttached,
+    isCurrentPageAgentOwned,
+    getPendingRequests,
+    getCachedSnapshot,
+    setCachedSnapshot,
     recoverWedgedPage,
     disconnect,
     assertNoPendingDialog,

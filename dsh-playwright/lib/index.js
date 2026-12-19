@@ -33,7 +33,7 @@ export function apply(ctx, config = {}) {
   ctx.inject(['settings'], (settingsCtx) => {
     settingsCtx.effect(() => settingsCtx.settings.configure({ auto: false }, ctx.fiber));
   });
-  // A connected user's browser is only detached; only our own instance is quit.
-  ctx.effect(() => () => session.disconnect());
+  // Detach cleanly on unload without closing agent-opened tabs in an attached user browser.
+  ctx.effect(() => () => session.disconnect({ closeOpenedTabs: false }));
   registerBrowserTools(ctx, createOperations(ctx, session));
 }

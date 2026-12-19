@@ -1,73 +1,95 @@
 import { throwIfAborted } from './async.js';
 import { formatResult } from './results.js';
-import { SHOT_OUTPUT } from './screenshot.js';
+import { OBSERVATION_OUTPUT } from './screenshot.js';
 
-const DESCRIPTIONS = {
-  open: 'Open a URL and wait for the page to load; returns the final address and page title.',
-  status:
-    'Report the browser and current page state without opening a connection: whether it is online, attached to your running browser or plugin-launched, the current URL and title, the tab count, any open JavaScript dialog, and counts of recent console, page, and network errors.',
-  tabs: 'Manage open tabs. Pass {} to list all tabs (* marks the current one); if every field is required, pass {"index":null,"url":null,"close":false} to list, not index:0 as an omission placeholder. To switch, pass exactly one of index or url (a URL or title substring); add close:true to close that target. Passing both selectors or close:true without a target is an error. In attach mode this takes over a page you opened by hand. A stuck renderer is marked (not responding), and a title-based match that misses says so in the error.',
-  attach:
-    'Attach to an already-running browser over CDP, reusing its logins, cookies, extensions and open tabs — no DSH restart needed. Without endpoint: keep the current endpoint if already attached, else use PW_CDP_ENDPOINT (auto when unset).',
-  snapshot:
-    'Capture an accessibility snapshot of the page or a subtree, as a compact tree with element refs such as [ref=e2] and iframe refs such as [ref=f1e3]. The other browser_* tools take a ref as their target. Refs belong to the latest snapshot only: take a new one after the page changes. For long prose, use browser_extract instead.',
-  click: 'Click, double-click, right-click, or hover an element, and report any tab the action opens.',
-  type: 'Click an element, then type text character by character — for inputs that react to individual keystrokes (optional delay simulates human typing speed).',
-  fill: 'Fill a text input or textarea in one step (faster than type; clears and writes once, no per-character simulation).',
-  select: 'Select one or more options in a native <select> dropdown.',
-  upload:
-    'Attach local files to a file input, including one hidden behind a styled button, or to a button that opens a file chooser when clicked.',
-  press: 'Press a keyboard key or chord on the page, e.g. Enter, Tab, Escape, ArrowDown, Control+a.',
-  dialog:
-    'Accept or dismiss the confirm, prompt, or beforeunload dialog that paused a previous action. alert dialogs are accepted automatically.',
-  wait: 'Wait for a condition — an element reaching a state, a URL match, or a load state — or for a fixed time when no condition is given.',
-  extract:
-    'Extract visible text from the page or one element. Long text is returned in pages of limit characters starting at offset.',
-  html: "Extract the HTML of the page or one element's outerHTML. Long HTML is returned in pages of limit characters starting at offset.",
-  eval: 'Execute a JavaScript expression in the page context and return the result (for DOM diagnostics, scrolling, or reading structured data).',
-  logs: 'Read recent console messages, uncaught page errors, and failed or 4xx/5xx requests from the open tabs, most recent last.',
-  screenshot:
-    'Take a PNG screenshot of the viewport, the full page, or one element, save it to disk, and return the absolute file path; a model that accepts image input also sees the image itself (otherwise you get the path only, viewable with read_image).',
-  close:
-    'Close the browser instance to free resources (the next browser_open restarts it automatically). In attach mode this only disconnects; it never closes your browser.',
-};
+const OBSERVE_ENUM = ['none', 'diff', 'interactive', 'snapshot', 'text', 'screenshot'];
 
-// Keep parameter rules and nullable optional values identical across all tools.
-const TARGET_PROPS = {
-  selector: {
-    type: 'string',
-    description: 'CSS selector or Playwright selector (e.g. text=Login); omit when using ref',
-  },
-  ref: {
-    type: 'string',
-    description: 'Element ref from browser_snapshot (e.g. "e12" or iframe ref "f1e3"); omit when using selector',
-  },
-  nth: {
-    type: 'integer',
-    description: 'Zero-based match index when selector matches multiple elements (cannot be combined with ref)',
-  },
-  visibleOnly: {
-    type: 'boolean',
-    description: 'Filter selector matches to visible elements before picking (default true)',
+const SCOPE_SCHEMA = {
+  type: 'object',
+  description: 'Optional scoping/pagination for observation output',
+  properties: {
+    selector: { type: 'string', description: 'CSS/Playwright selector to scope observation' },
+    ref: { type: 'string', description: 'Element ref from previous snapshot' },
+    nth: { type: 'integer', description: 'Zero-based match index when using selector' },
+    depth: { type: 'integer', description: 'Max ARIA tree depth' },
+    boxes: { type: 'boolean', description: 'Include viewport bounding boxes' },
+    limit: {
+      type: 'integer',
+      description: 'Max output characters (default 10000 interactive / 12000 snapshot / 15000 text)',
+    },
+    offset: { type: 'integer', description: 'Character offset for pagination' },
+    fullPage: {
+      type: 'boolean',
+      description: 'Full-page screenshot (only when observe="screenshot" and unscoped)',
+    },
+    filename: { type: 'string', description: 'Optional PNG filename/path for screenshot' },
+    timeout: { type: 'number', description: 'Observation timeout in ms' },
   },
 };
 
-const DIALOG_OVERRIDE_PROPS = {
-  dialog: {
-    type: 'string',
-    enum: ['accept', 'dismiss'],
-    description:
-      'How to settle a confirm, prompt, or beforeunload dialog this action triggers; omit to pause and resolve it with browser_dialog',
-  },
-  promptText: {
-    type: 'string',
-    description: 'Text to submit when dialog is "accept" on a prompt() dialog',
-  },
+const SETTLE_SCHEMA = {
+  description:
+    'Adaptive post-action DOM+network settle: true (default, 250ms quiet / 2500ms cap), false to skip, or { quietMs, maxMs }',
+  oneOf: [
+    { type: 'boolean' },
+    {
+      type: 'object',
+      properties: {
+        quietMs: { type: 'number', description: 'DOM quiet window in ms (default 250)' },
+        maxMs: { type: 'number', description: 'Max settle cap in ms (default 2500)' },
+      },
+    },
+  ],
 };
 
-const ELEMENT_TIMEOUT = {
-  type: 'number',
-  description: 'Element action timeout in ms, default 10000; 0 disables the timeout',
+const STEP_SCHEMA = {
+  type: 'object',
+  required: ['op'],
+  properties: {
+    op: {
+      type: 'string',
+      enum: ['click', 'fill', 'type', 'select', 'press', 'upload', 'wait', 'scroll', 'dialog'],
+      description: 'Action kind',
+    },
+    ref: { type: 'string', description: 'Snapshot ref (e.g. "e12" or iframe "f1e3")' },
+    selector: { type: 'string', description: 'CSS/Playwright selector (omit when using ref)' },
+    nth: { type: 'integer', description: 'Zero-based match index for selector' },
+    visibleOnly: { type: 'boolean', description: 'Filter selector matches to visible elements' },
+    action: {
+      type: 'string',
+      description: 'For click: click|dblclick|rightclick|hover; for dialog: accept|dismiss',
+    },
+    text: { type: 'string', description: 'Text for fill/type, or text to wait for in op:"wait"' },
+    delay: { type: 'number', description: 'Keystroke delay in ms for op:"type"' },
+    key: { type: 'string', description: 'Key or chord for op:"press" (e.g. Enter, Escape, Control+a)' },
+    values: { type: 'array', items: { type: 'string' }, description: 'Values/labels/indices for op:"select"' },
+    by: { type: 'string', enum: ['value', 'label', 'index'], description: 'Match mode for op:"select"' },
+    files: { type: 'array', items: { type: 'string' }, description: 'Local file paths for op:"upload"' },
+    triggerClick: {
+      type: 'boolean',
+      description: 'For op:"upload": click dynamic upload button and intercept filechooser',
+    },
+    state: {
+      type: 'string',
+      enum: ['visible', 'hidden', 'attached', 'detached'],
+      description: 'Element state for op:"wait"',
+    },
+    url: { type: 'string', description: 'URL substring or glob for op:"wait"' },
+    loadState: {
+      type: 'string',
+      enum: ['domcontentloaded', 'load', 'networkidle'],
+      description: 'Load state for op:"wait"',
+    },
+    ms: { type: 'number', description: 'Sleep ms for op:"wait" when no condition given' },
+    direction: {
+      type: 'string',
+      enum: ['down', 'up', 'top', 'bottom', 'into_view'],
+      description: 'Scroll direction for op:"scroll"',
+    },
+    amount: { type: 'number', description: 'Scroll pixels for op:"scroll" (default 600)' },
+    promptText: { type: 'string', description: 'Text for prompt() dialog when op:"dialog" action:"accept"' },
+    timeout: { type: 'number', description: 'Step timeout in ms (default 10000)' },
+  },
 };
 
 const TEXT_OUTPUT = {
@@ -75,293 +97,216 @@ const TEXT_OUTPUT = {
   render: (_args, value) => [{ type: 'text', text: String(value) }],
 };
 
-/** Register the public browser_* contracts without exposing session internals. */
-export function registerBrowserTools(ctx, ops) {
-  function registerTool(op, description, props, required = [], output = TEXT_OUTPUT) {
-    const requiredKeys = new Set(required);
-    const properties = {};
-    for (const [key, spec] of Object.entries(props)) {
-      const { description: parameterDescription, ...schema } = spec;
-      properties[key] = requiredKeys.has(key)
-        ? { ...schema, description: parameterDescription }
-        : {
-            oneOf: [schema, { type: 'null' }],
-            description: parameterDescription + ' Optional; omit or pass null to use the default behavior.',
-          };
-    }
-    ctx.tools.register({
-      name: 'browser_' + op,
-      description,
-      parameters: { type: 'object', additionalProperties: false, properties, required },
-      output,
-      async execute(args, exec) {
-        const signal = exec && exec.signal;
-        throwIfAborted(signal);
-        // Some model APIs require every property. Optional nulls mean omission,
-        // never tab 0 or the literal string "null"; required fields stay required.
-        const resolved = Object.fromEntries(
-          Object.entries(args || {}).filter(([key, value]) => value !== null || requiredKeys.has(key))
-        );
-        return formatResult(op, await ops[op](resolved, signal));
-      },
-    });
-  }
+const DIALOG_POLICY_PROPS = {
+  dialog: { type: 'string', enum: ['accept', 'dismiss'], description: 'Auto-handle confirm/prompt/beforeunload dialogs' },
+  promptText: { type: 'string', description: 'Text to enter when accepting a prompt() dialog' },
+};
 
-  registerTool(
-    'open',
-    DESCRIPTIONS.open,
-    {
-      url: {
+function stripNulls(value, requiredKeys = null) {
+  if (Array.isArray(value)) {
+    return value.map((item) => (item && typeof item === 'object' ? stripNulls(item) : item));
+  }
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (val === null && !(requiredKeys && requiredKeys.has(key))) continue;
+    out[key] = val && typeof val === 'object' ? stripNulls(val) : val;
+  }
+  return out;
+}
+
+const TOOL_SPECS = [
+  {
+    op: 'navigate',
+    output: OBSERVATION_OUTPUT,
+    description:
+      'Open a URL in one turn: optionally attaches to live Chrome/Edge or headless mode, opens a tracked new tab when attached to a user tab, waits for optional condition + adaptive DOM settle, and returns an initial observation (default: compact interactive ARIA snapshot).',
+    required: ['url'],
+    properties: {
+      url: { type: 'string', description: 'Full URL to open (http/https/file/chrome-extension/about:blank)' },
+      mode: {
         type: 'string',
+        description: '"current" (default), "headless", "chrome", "msedge", "auto", or custom CDP URL',
+      },
+      newTab: {
+        type: 'boolean',
         description:
-          'Full URL to open (with protocol, e.g. https://www.baidu.com); http, https, file, chrome-extension, and about:blank are allowed',
+          'Open in a new tracked tab (auto-defaults to true when attached to a pre-existing user tab, false when reusing an agent tab)',
       },
       waitUntil: {
         type: 'string',
         enum: ['commit', 'domcontentloaded', 'load', 'networkidle'],
-        description: 'Wait strategy: commit / domcontentloaded / load / networkidle; default domcontentloaded',
+        description: 'Navigation waitUntil (default domcontentloaded)',
       },
-      timeout: { type: 'number', description: 'Load timeout in ms, default 30000; 0 disables the timeout' },
-      newTab: {
-        type: 'boolean',
-        description:
-          'When true, opens the URL in a new tab and selects it, leaving existing tabs untouched; use this in attach mode to avoid navigating a tab the user is reading',
+      waitFor: {
+        type: 'object',
+        description: 'Optional post-navigation wait condition: { selector?, text?, url?, loadState?, state?, ms?, timeout? }',
+        properties: {
+          selector: { type: 'string' },
+          text: { type: 'string' },
+          url: { type: 'string' },
+          loadState: { type: 'string', enum: ['domcontentloaded', 'load', 'networkidle'] },
+          state: { type: 'string', enum: ['visible', 'hidden', 'attached', 'detached'] },
+          ms: { type: 'number' },
+          timeout: { type: 'number' },
+        },
       },
-      ...DIALOG_OVERRIDE_PROPS,
-    },
-    ['url']
-  );
-  registerTool('status', DESCRIPTIONS.status, {});
-  registerTool('attach', DESCRIPTIONS.attach, {
-    endpoint: {
-      type: 'string',
-      description:
-        'CDP endpoint: a channel name (chrome / msedge), http://127.0.0.1:9222, ws://…; comma-separate for fallbacks, auto = chrome then 9222; the special value launch switches back to a plugin-launched browser',
-    },
-    page: {
-      type: 'string',
-      description:
-        'Pick the tab to drive by URL or title substring (overrides PW_CDP_PAGE); a miss is an error rather than an arbitrary pick',
-    },
-  });
-  registerTool('tabs', DESCRIPTIONS.tabs, {
-    index: {
-      type: 'integer',
-      description:
-        'Zero-based non-negative integer from the browser_tabs list; omit or pass null to list tabs or match by url',
-    },
-    url: {
-      type: 'string',
-      description: 'Match a tab by non-empty URL or title substring; omit or pass null when selecting by index or listing',
-    },
-    close: {
-      type: 'boolean',
-      description: 'With index/url: true closes that target (destructive); false, null or omission does not close it',
-    },
-  });
-  registerTool('snapshot', DESCRIPTIONS.snapshot, {
-    selector: { type: 'string', description: 'CSS selector to scope the snapshot to a subtree' },
-    ref: { type: 'string', description: 'Element ref from a previous snapshot to scope to a subtree' },
-    nth: { type: 'integer', description: 'Zero-based match index when scoping by selector' },
-    depth: { type: 'integer', description: 'Maximum tree depth to include' },
-    boxes: {
-      type: 'boolean',
-      description: "When true, appends each element's viewport bounding box as [box=x,y,width,height]",
-    },
-    limit: {
-      type: 'integer',
-      description: 'Max characters of returned snapshot (non-negative integer), default 30000; 0 returns an empty result',
-    },
-    offset: { type: 'integer', description: 'Character offset for paginating a truncated snapshot, default 0' },
-    timeout: { type: 'number', description: 'Timeout in ms, default 10000' },
-  });
-  registerTool('click', DESCRIPTIONS.click, {
-    ...TARGET_PROPS,
-    action: {
-      type: 'string',
-      enum: ['click', 'dblclick', 'rightclick', 'hover'],
-      description: 'Pointer action to perform, default "click"',
-    },
-    timeout: ELEMENT_TIMEOUT,
-    ...DIALOG_OVERRIDE_PROPS,
-  });
-  registerTool(
-    'type',
-    DESCRIPTIONS.type,
-    {
-      ...TARGET_PROPS,
-      text: { type: 'string', description: 'Text to input' },
-      delay: { type: 'number', description: 'Delay between keystrokes in ms, default 0' },
-      timeout: ELEMENT_TIMEOUT,
-      ...DIALOG_OVERRIDE_PROPS,
-    },
-    ['text']
-  );
-  registerTool(
-    'fill',
-    DESCRIPTIONS.fill,
-    {
-      ...TARGET_PROPS,
-      text: { type: 'string', description: 'Text to fill' },
-      timeout: ELEMENT_TIMEOUT,
-      ...DIALOG_OVERRIDE_PROPS,
-    },
-    ['text']
-  );
-  registerTool(
-    'select',
-    DESCRIPTIONS.select,
-    {
-      ...TARGET_PROPS,
-      values: {
-        type: 'array',
-        items: { type: 'string' },
-        description: 'Option value(s), label(s), or zero-based index string(s) to select',
-      },
-      by: {
+      settle: SETTLE_SCHEMA,
+      observe: {
         type: 'string',
-        enum: ['value', 'label', 'index'],
-        description: 'How to match values: "value", "label", or "index" (omit to match by value or label automatically)',
+        enum: OBSERVE_ENUM,
+        description: 'Initial page observation to return (default "interactive")',
       },
-      timeout: ELEMENT_TIMEOUT,
-      ...DIALOG_OVERRIDE_PROPS,
+      scope: SCOPE_SCHEMA,
+      cleanup: { type: 'boolean', description: 'If true, close agent tabs & disconnect after capturing observation' },
+      timeout: { type: 'number', description: 'Navigation timeout in ms (default 30000)' },
+      attachTimeout: { type: 'number', description: 'CDP attach timeout in ms (default 20000)' },
+      ...DIALOG_POLICY_PROPS,
     },
-    ['values']
-  );
-  registerTool(
-    'upload',
-    DESCRIPTIONS.upload,
-    {
-      ...TARGET_PROPS,
-      visibleOnly: {
-        type: 'boolean',
-        description:
-          'Filter selector matches to visible elements (defaults to false for an <input type="file">, true when triggerClick is true)',
-      },
-      triggerClick: {
-        type: 'boolean',
-        description:
-          'When true, clicks the target and uses the file chooser it opens (for apps that create the file input dynamically). Default false: sets files on the existing <input type="file"> with no click side effects',
-      },
-      files: {
+  },
+  {
+    op: 'act',
+    output: OBSERVATION_OUTPUT,
+    description:
+      'Execute a single page action OR an ordered steps[] batch serially with fail-fast recovery, adaptive DOM settle, and automatic post-action observation (default: compact diff vs previous snapshot). Eliminates separate wait/snapshot turns.',
+    required: [],
+    properties: {
+      steps: {
         type: 'array',
-        items: { type: 'string' },
-        description:
-          'Local file path(s) to upload. Files inside credential directories (such as .ssh, .aws, .gnupg), browser profile directories, or the Windows system directory are refused',
+        items: STEP_SCHEMA,
+        description: 'Ordered list of actions to run serially (click, fill, type, select, press, upload, wait, scroll, dialog)',
       },
-      timeout: {
-        type: 'number',
-        description:
-          'Element/filechooser timeout in ms (default 10000, or 3000 for the filechooser wait); 0 disables the timeout',
+      ...STEP_SCHEMA.properties,
+      settle: SETTLE_SCHEMA,
+      observe: {
+        type: 'string',
+        enum: OBSERVE_ENUM,
+        description: 'Post-action observation (default "diff", auto-falls back to "interactive" on URL/major change)',
       },
-      ...DIALOG_OVERRIDE_PROPS,
+      scope: SCOPE_SCHEMA,
+      cleanup: { type: 'boolean', description: 'If true, close agent tabs & disconnect after capturing observation' },
+      timeout: { type: 'number', description: 'Default per-step timeout in ms (default 10000)' },
+      ...DIALOG_POLICY_PROPS,
     },
-    ['files']
-  );
-  registerTool(
-    'press',
-    DESCRIPTIONS.press,
-    {
-      key: { type: 'string', description: 'Key name or chord, e.g. Enter / Tab / Escape / ArrowDown / Control+a' },
-      ...DIALOG_OVERRIDE_PROPS,
+  },
+  {
+    op: 'inspect',
+    output: OBSERVATION_OUTPUT,
+    description:
+      'Unified read-only browser inspection. Pass include:[...] to fetch one or more signals in a single call (interactive, diff, snapshot, text, html, screenshot, logs, status, tabs).',
+    required: [],
+    properties: {
+      include: {
+        type: 'array',
+        items: {
+          type: 'string',
+          enum: ['interactive', 'diff', 'snapshot', 'text', 'html', 'screenshot', 'logs', 'status', 'tabs'],
+        },
+        description: 'Signals to return (default ["interactive"])',
+      },
+      ...SCOPE_SCHEMA.properties,
+      logTypes: { type: 'array', items: { type: 'string', enum: ['console', 'pageerror', 'network'] } },
+      logLimit: { type: 'integer' },
+      clearLogs: { type: 'boolean' },
+      cleanup: { type: 'boolean', description: 'If true, close agent tabs & disconnect after capturing inspection' },
     },
-    ['key']
-  );
-  registerTool(
-    'dialog',
-    DESCRIPTIONS.dialog,
-    {
+  },
+  {
+    op: 'run',
+    output: OBSERVATION_OUTPUT,
+    description:
+      'Programmatic Playwright execution in one turn: runs an async JS script in a sandbox with { page, openTab, tabs, switchTab, closeOpenedTabs, settle, snapshot, extract, sleep }. Ideal for multi-step wizards, dynamic loops, scroll-and-scrape, and multi-page audits.',
+    required: ['code'],
+    properties: {
+      code: {
+        type: 'string',
+        description:
+          'Async JS function body (with page/openTab/settle/snapshot/extract/sleep in scope) or async ({ page }) => { ... } expression; return any JSON-serializable result.',
+      },
+      mode: {
+        type: 'string',
+        description: '"current" (default), "headless", "chrome", "msedge", "auto", or custom CDP URL',
+      },
+      timeout: { type: 'number', description: 'Script timeout in ms (default 30000, max 120000)' },
+      maxReturnChars: { type: 'integer', description: 'Max chars of returned value (default 12000)' },
+      observe: {
+        type: 'string',
+        enum: OBSERVE_ENUM,
+        description: 'Optional post-script observation (default "none")',
+      },
+      scope: SCOPE_SCHEMA,
+      cleanup: { type: 'boolean', description: 'If true, close agent tabs & disconnect after script finishes' },
+      attachTimeout: { type: 'number' },
+      ...DIALOG_POLICY_PROPS,
+    },
+  },
+  {
+    op: 'session',
+    output: TEXT_OUTPUT,
+    description:
+      'Manage browser lifecycle & tabs: status, attach, launch (headless), tabs (list), switch, close_tab, or close (defaults closeOpenedTabs:true in attach mode so all agent-opened tabs close and CDP disconnects in 1 call).',
+    required: ['action'],
+    properties: {
       action: {
         type: 'string',
-        enum: ['accept', 'dismiss'],
-        description: 'Whether to accept (OK) or dismiss (Cancel) the open dialog',
+        enum: ['status', 'attach', 'launch', 'tabs', 'switch', 'close_tab', 'close'],
+        description: 'Session/tab lifecycle action',
       },
-      promptText: { type: 'string', description: 'Text to enter when accepting a prompt() dialog' },
-    },
-    ['action']
-  );
-  registerTool('wait', DESCRIPTIONS.wait, {
-    ms: { type: 'number', description: 'Milliseconds to wait when no condition is given, default 1000; 0 does not wait' },
-    selector: { type: 'string', description: 'CSS/Playwright selector to wait for' },
-    ref: { type: 'string', description: 'Element ref from browser_snapshot to wait for' },
-    nth: { type: 'integer', description: 'Zero-based match index when waiting on selector' },
-    state: {
-      type: 'string',
-      enum: ['visible', 'hidden', 'attached', 'detached'],
-      description: 'Target element state when waiting on selector or ref, default "visible"',
-    },
-    url: {
-      type: 'string',
-      description: 'Wait until the page URL contains this substring (or matches this glob when it contains *)',
-    },
-    loadState: {
-      type: 'string',
-      enum: ['domcontentloaded', 'load', 'networkidle'],
-      description: 'Wait for the page load state to settle',
-    },
-    timeout: { type: 'number', description: 'Condition timeout in ms, default 10000; 0 disables the timeout' },
-  });
-  registerTool('extract', DESCRIPTIONS.extract, {
-    selector: { type: 'string', description: 'CSS selector; defaults to the whole page text' },
-    ref: { type: 'string', description: 'Element ref from browser_snapshot' },
-    nth: { type: 'integer', description: 'Zero-based match index when using selector' },
-    limit: {
-      type: 'integer',
-      description: 'Max characters of returned text (non-negative integer), default 20000; 0 returns an empty result',
-    },
-    offset: { type: 'integer', description: 'Character offset for paginating truncated text, default 0' },
-    timeout: { type: 'number', description: 'Element timeout in ms, default 5000' },
-  });
-  registerTool('html', DESCRIPTIONS.html, {
-    selector: { type: 'string', description: 'CSS selector; defaults to the whole page HTML' },
-    ref: { type: 'string', description: 'Element ref from browser_snapshot' },
-    nth: { type: 'integer', description: 'Zero-based match index when using selector' },
-    limit: {
-      type: 'integer',
-      description: 'Max characters of returned HTML (non-negative integer), default 50000; 0 returns an empty result',
-    },
-    offset: { type: 'integer', description: 'Character offset for paginating truncated HTML, default 0' },
-    timeout: { type: 'number', description: 'Element timeout in ms, default 5000' },
-  });
-  registerTool(
-    'eval',
-    DESCRIPTIONS.eval,
-    {
-      expression: { type: 'string', description: 'JS expression to evaluate, e.g. document.title or an IIFE' },
-      timeout: { type: 'number', description: 'Evaluation timeout in ms, default 30000; 0 disables the timeout' },
-      ...DIALOG_OVERRIDE_PROPS,
-    },
-    ['expression']
-  );
-  registerTool('logs', DESCRIPTIONS.logs, {
-    types: {
-      type: 'array',
-      items: { type: 'string', enum: ['console', 'pageerror', 'network'] },
-      description: 'Filter to specific log categories; omit to return all categories',
-    },
-    limit: { type: 'integer', description: 'Max recent entries to return (non-negative integer), default 50' },
-    clear: { type: 'boolean', description: 'When true, clears the returned log categories after reading' },
-  });
-  registerTool(
-    'screenshot',
-    DESCRIPTIONS.screenshot,
-    {
-      filename: {
-        type: 'string',
-        description:
-          'PNG output path or filename (use a .png suffix); absolute paths are used directly, relative paths resolve under PW_SHOT_DIR (default: plugin shots dir); default shot-<timestamp>.png',
-      },
-      fullPage: {
+      endpoint: { type: 'string', description: 'For attach: chrome | msedge | auto | http://... | ws://...' },
+      page: { type: 'string', description: 'For attach: pick tab by URL/title substring' },
+      index: { type: 'integer', description: 'For switch/close_tab: zero-based tab index' },
+      url: { type: 'string', description: 'For switch/close_tab: URL or title substring' },
+      agentOpened: { type: 'boolean', description: 'For close_tab: true closes all tabs opened by this agent' },
+      closeOpenedTabs: {
         type: 'boolean',
-        description: 'Whether to capture the full page; default is viewport only (cannot be combined with selector or ref)',
+        description: 'For close: whether to close all agent-opened tabs before disconnecting (default true in attach mode)',
       },
-      selector: { type: 'string', description: 'CSS selector to screenshot a single element' },
-      ref: { type: 'string', description: 'Element ref from browser_snapshot to screenshot a single element' },
-      nth: { type: 'integer', description: 'Zero-based match index when using selector' },
-      timeout: { type: 'number', description: 'Element screenshot timeout in ms, default 10000' },
+      timeout: { type: 'number', description: 'For attach: CDP connect timeout in ms (default 20000)' },
     },
-    undefined,
-    SHOT_OUTPUT
-  );
-  registerTool('close', DESCRIPTIONS.close, {});
+  },
+];
+
+/** Register the 5 public browser_* tools without exposing session internals. */
+export function registerBrowserTools(ctx, ops) {
+  for (const spec of TOOL_SPECS) {
+    const requiredKeys = new Set(spec.required);
+    const properties = {};
+    for (const [key, propSpec] of Object.entries(spec.properties)) {
+      const { description: parameterDescription, ...schema } = propSpec;
+      if (requiredKeys.has(key)) {
+        properties[key] = parameterDescription ? { ...schema, description: parameterDescription } : schema;
+      } else {
+        const branches = Array.isArray(schema.oneOf) ? [...schema.oneOf, { type: 'null' }] : [schema, { type: 'null' }];
+        properties[key] = {
+          oneOf: branches,
+          description:
+            (parameterDescription ? parameterDescription + ' ' : '') +
+            'Optional; omit or pass null to use the default behavior.',
+        };
+      }
+    }
+
+    ctx.tools.register({
+      name: 'browser_' + spec.op,
+      description: spec.description,
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties,
+        required: spec.required,
+      },
+      output: spec.output,
+      async execute(args, exec) {
+        const signal = exec && exec.signal;
+        throwIfAborted(signal);
+        const resolved = stripNulls(args || {}, requiredKeys);
+        const raw = await ops[spec.op](resolved, signal);
+        const formatted = formatResult(spec.op, raw);
+        if (spec.op === 'act' && raw && raw.failedStep) {
+          throw new Error(formatted.text);
+        }
+        return formatted;
+      },
+    });
+  }
 }

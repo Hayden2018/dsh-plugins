@@ -18,7 +18,7 @@ const TEMPLATE_URL = new URL('../assets/skill-template.en.md', import.meta.url);
 const RANK = 600;
 const INVOCATION = { modelInvocable: true, userInvocable: true };
 const DESCRIPTION =
-  'Tactics for the playwright-browser browser_* tools: tool selection, reliable interaction patterns, and recovery from failed selectors, empty extracts, and dialogs. Use before automating a site for the first time, when a browser_* tool fails or returns empty, or when automating search or login flows.';
+  'Tactical playbook for playwright-browser (5-tool Playwright automation): single-turn navigation, ordered browser_act batches, compact interactive/diff observations, sandboxed browser_run scripts, strict-mode locator hygiene, and zero-turn attach-mode cleanup. Use before automating a site for the first time, when a browser_* tool fails or returns empty, or when automating search or login flows.';
 
 const CANDIDATE = {
   name: 'playwright-browser-tips',

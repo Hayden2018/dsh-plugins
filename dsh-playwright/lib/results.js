@@ -1,6 +1,16 @@
 /** English presentation only; page-derived text and values are never translated. */
-const titleLabel = (result) => (result.unresponsive ? '(not responding)' : '(untitled)');
-const pageTitle = (result) => result.title || titleLabel(result);
+import { scaledNote } from './screenshot.js';
+
+const titleLabel = (r) => (r.unresponsive ? '(not responding)' : '(untitled)');
+const pageTitle = (r) => r.title || titleLabel(r);
+
+function formatTruncated(body, meta) {
+  if (!meta || !meta.truncated) return body;
+  if (meta.end < meta.totalLength) {
+    return `${body}\n… [chars ${meta.offset}–${meta.end} of ${meta.totalLength}; pass offset=${meta.end} to continue]`;
+  }
+  return `${body}\n… [chars ${meta.offset}–${meta.end} of ${meta.totalLength} (end)]`;
+}
 
 function tabsHint(count) {
   return (
@@ -10,12 +20,11 @@ function tabsHint(count) {
 }
 
 function formatTabs(rows) {
-  const stuck = rows.filter((tab) => tab.unresponsive).length;
-  return (
-    `${rows.length} open tab(s) (* = current):\n` +
-    rows.map((tab) => `[${tab.index}]${tab.current ? '*' : ' '} ${pageTitle(tab)} — ${tab.url}`).join('\n') +
-    (stuck ? tabsHint(stuck) : '')
+  const stuck = rows.filter((t) => t.unresponsive).length;
+  const lines = rows.map(
+    (t) => `[${t.index}]${t.current ? '*' : ' '}${t.agentOpened ? '[agent] ' : ' '}${pageTitle(t)} — ${t.url}`
   );
+  return `${rows.length} open tab(s) (* = current):\n${lines.join('\n')}` + (stuck ? tabsHint(stuck) : '');
 }
 
 function formatIssuesLine(issues) {
@@ -24,156 +33,222 @@ function formatIssuesLine(issues) {
   if (issues.consoleErrors) parts.push(`${issues.consoleErrors} console error(s)`);
   if (issues.pageErrors) parts.push(`${issues.pageErrors} page error(s)`);
   if (issues.networkErrors) parts.push(`${issues.networkErrors} network failure(s)`);
-  return parts.length ? `\nRecent issues: ${parts.join(', ')} (call browser_logs to inspect)` : '';
+  return parts.length ? `\nRecent issues: ${parts.join(', ')}` : '';
 }
 
-function formatDialogPaused(dialog) {
-  const def = dialog.type === 'prompt' && dialog.defaultValue ? ` [default: "${dialog.defaultValue}"]` : '';
-  return (
-    `Dialog open (${dialog.type}): "${dialog.message}"${def}\n` +
-    'Call browser_dialog({ action: "accept" | "dismiss" }) before running other page actions.'
-  );
-}
-
-function formatActionAnnotations(result) {
-  const notes = [];
-  if (result.dialogs && result.dialogs.length) {
-    for (const d of result.dialogs) {
-      notes.push(`dialog ${d.handled}: ${d.type} "${d.message}"`);
-    }
+function formatStatus(r) {
+  if (r.error) return `Error: ${r.error}`;
+  if (r.open) {
+    const conn = r.mode === 'attached' ? `attached (${r.endpoint})` : 'headless launched';
+    const pending = r.pendingDialog
+      ? `\nPending dialog (${r.pendingDialog.type}): "${r.pendingDialog.message}" — call browser_act({ op: "dialog", action: "accept"|"dismiss" })`
+      : '';
+    return (
+      `Browser online (${conn})\nURL: ${r.url}\nTitle: ${pageTitle(r)}\nTabs: ${r.tabs} (agent-opened: ${r.agentOpenedTabs || 0})` +
+      (r.matched ? `\nMatched: "${r.matched}"` : '') +
+      pending +
+      formatIssuesLine(r.issues)
+    );
   }
-  if (result.openedTabs && result.openedTabs.length) {
-    for (const tab of result.openedTabs) {
-      notes.push(`opened new tab [${tab.index}]: ${tab.url}`);
-    }
+  if (r.stalePage) {
+    return `Browser online, tracked tab closed (${r.tabs} tab(s) open; agent-opened: ${r.agentOpenedTabs || 0}).`;
   }
-  return notes.length ? ` (${notes.join('; ')})` : '';
+  return r.needAttach
+    ? `Not attached yet (configured: ${r.configured}).`
+    : 'Browser offline (next navigation launches clean headless Chromium).';
 }
 
-function formatTruncated(body, result) {
-  if (!result.truncated) return body;
-  if (result.end < result.totalLength) {
-    return `${body}\n… [showing chars ${result.offset}–${result.end} of ${result.totalLength}; pass offset=${result.end} to continue]`;
-  }
-  return `${body}\n… [showing chars ${result.offset}–${result.end} of ${result.totalLength} (end)]`;
-}
-
-function formatLogs(result) {
-  const header = `Logs: ${result.entries.length} shown of ${result.totalMatched} matched` +
-    (result.cleared ? ` (cleared; ${result.remaining} remaining)` : '');
-  if (!result.entries.length) return header;
-  const lines = result.entries.map((entry) => {
-    if (entry.kind === 'network') {
-      const detail = entry.status !== undefined
-        ? `HTTP ${entry.status}${entry.statusText ? ` ${entry.statusText}` : ''}`
-        : entry.failure || 'failed';
-      return `[${entry.ts}] [network/${entry.level}] ${entry.method} ${entry.url} — ${detail}`;
+function formatLogs(r) {
+  const header =
+    `Logs: ${r.entries.length} of ${r.totalMatched}` +
+    (r.cleared ? ` (cleared; ${r.remaining} remaining)` : '');
+  if (!r.entries.length) return header;
+  const lines = r.entries.map((e) => {
+    if (e.kind === 'network') {
+      const detail =
+        e.status !== undefined
+          ? `HTTP ${e.status}${e.statusText ? ` ${e.statusText}` : ''}`
+          : e.failure || 'failed';
+      return `[${e.ts}] [network/${e.level}] ${e.method} ${e.url} — ${detail}`;
     }
-    return `[${entry.ts}] [${entry.kind}/${entry.level}] ${entry.text}`;
+    return `[${e.ts}] [${e.kind}/${e.level}] ${e.text}`;
   });
   return `${header}\n${lines.join('\n')}`;
 }
 
-function formatStatus(result) {
-  if (result.error) return `Error: ${result.error}`;
-  if (result.open) {
-    const connection =
-      result.mode === 'attached'
-        ? `attached to your running browser: ${result.endpoint}`
-        : 'plugin-launched instance';
-    const pendingLine = result.pendingDialog
-      ? `\nPending dialog (${result.pendingDialog.type}): "${result.pendingDialog.message}" — call browser_dialog to resolve`
-      : '';
-    return (
-      `Browser online (${connection})\nCurrent URL: ${result.url}\nPage title: ${pageTitle(result)}\nTabs: ${result.tabs}` +
-      (result.matched ? `\n(tab selected by "${result.matched}")` : '') +
-      pendingLine +
-      formatIssuesLine(result.issues)
-    );
+function formatActionAnnotations(r) {
+  const notes = [];
+  if (r.dialogs && r.dialogs.length) {
+    for (const d of r.dialogs) notes.push(`dialog ${d.handled}: ${d.type} "${d.message}"`);
   }
-  if (result.stalePage) {
-    return (
-      `The browser is still online, but the tab it was tracking has been closed (${result.tabs} tab(s) open).\n` +
-      "The next page operation will select or create a tab; browser_attach's page argument selects a specific existing one."
-    );
+  if (r.openedTabs && r.openedTabs.length) {
+    for (const t of r.openedTabs) notes.push(`popup tab [${t.index}]: ${t.url}`);
   }
-  if (result.needAttach) {
-    return (
-      `Not attached yet (configured endpoint: ${result.configured}).\n` +
-      'The next page operation attaches to that endpoint; a status query deliberately does NOT open a CDP connection.\n' +
-      'Call browser_attach to connect. If Chrome shows an "Allow remote debugging?" dialog, click Allow.'
-    );
+  if (r.cleanup) {
+    const closedInfo = r.cleanup.closedTabs ? `, closed ${r.cleanup.closedTabs} agent tab(s)` : '';
+    notes.push(r.cleanup.detached ? `disconnected${closedInfo}` : 'browser closed');
   }
+  return notes.length ? ` (${notes.join('; ')})` : '';
+}
+
+function formatDialogPaused(d) {
+  const def = d.type === 'prompt' && d.defaultValue ? ` [default: "${d.defaultValue}"]` : '';
   return (
-    "Browser is not open (no CDP endpoint is configured, so the next page operation launches the plugin's own browser).\n" +
-    'A status query deliberately does not open any connection.'
+    `Dialog open (${d.type}): "${d.message}"${def}\n` +
+    'Resolve via browser_act({ op: "dialog", action: "accept" | "dismiss" }).'
   );
 }
 
-/** Preserve ordinary string outputs and the screenshot's structured value. */
+function appendObservation(obs, textParts, imageRef) {
+  if (!obs) return;
+  if (obs.kind === 'screenshot' && obs.shot) {
+    textParts.push(`Screenshot saved: ${obs.shot.path}${scaledNote(obs.shot.image)}`);
+    if (obs.shot.image) {
+      imageRef.image = obs.shot.image;
+    }
+    return;
+  }
+  if (obs.kind === 'diff') {
+    textParts.push(`[diff]\n${formatTruncated(obs.content, obs)}`);
+    return;
+  }
+  if (obs.kind === 'interactive') {
+    const ratio =
+      obs.rawLength && obs.compactLength
+        ? ` (${obs.compactLength}/${obs.rawLength} chars)`
+        : '';
+    const note = obs.diffReason ? ` [full: ${obs.diffReason}]` : '';
+    textParts.push(`[interactive${ratio}]${note}\n${formatTruncated(obs.content, obs)}`);
+    return;
+  }
+  if (obs.kind === 'snapshot') {
+    textParts.push(`[snapshot]\n${formatTruncated(obs.content, obs)}`);
+    return;
+  }
+  if (obs.kind === 'text') {
+    textParts.push(`[text]\n${formatTruncated(obs.content, obs)}`);
+    return;
+  }
+  if (obs.kind === 'html') {
+    textParts.push(`[html]\n${formatTruncated(obs.content, obs)}`);
+  }
+}
+
+/** Format raw operation output into DSH TEXT_OUTPUT or OBSERVATION_OUTPUT values. */
 export function formatResult(op, result) {
-  if (result === null || result === undefined) return '(empty result)';
-  // A paused action reports its dialog instead of a value; the action resumes with browser_dialog.
+  if (op === 'session') {
+    if (result === null || result === undefined) return '(empty result)';
+    switch (result.action) {
+      case 'status':
+        return formatStatus(result);
+      case 'attach':
+        return `Attached: ${result.endpoint}\nURL: ${result.url}\nTitle: ${pageTitle(result)}\nTabs: ${result.tabs}`;
+      case 'launch':
+        return 'Switched to clean headless browser (starts on next action).';
+      case 'tabs':
+        return formatTabs(result.tabs || []);
+      case 'switch':
+        return `Switched tab: ${result.url}\nTitle: ${pageTitle(result)}`;
+      case 'close_tab':
+        if (result.closed) return `Closed ${result.closedCount || 1} tab(s).`;
+        if (result.closeTimedOut) return 'Closing tab timed out (renderer unresponsive).';
+        return `Failed to close tab: ${result.closeFailed || 'unknown'}`;
+      case 'close':
+        return result.detached
+          ? `Disconnected from live browser (closed ${result.closedTabs || 0} agent tab(s); your browser keeps running).`
+          : 'Headless browser closed.';
+      default:
+        return JSON.stringify(result);
+    }
+  }
+
+  if (result === null || result === undefined) {
+    return { text: '(empty result)' };
+  }
+
   if (result.dialogPaused) {
-    return `${formatDialogPaused(result.dialogPaused)}${formatActionAnnotations(result)}`;
+    const extra = formatActionAnnotations(result);
+    const done =
+      result.completedSteps !== undefined
+        ? `Paused after ${result.completedSteps}/${result.totalSteps} step(s).\n`
+        : '';
+    return { text: `${done}${formatDialogPaused(result.dialogPaused)}${extra}` };
   }
+
+  const textParts = [];
+  const imageRef = { image: null };
+
   switch (op) {
-    case 'open': {
-      const prefix = result.newTab ? 'Page opened in new tab' : 'Page opened';
-      return `${prefix}: ${result.url}\nPage title: ${pageTitle(result)}${formatActionAnnotations(result)}`;
+    case 'navigate': {
+      const prefix = result.newTab ? 'Opened (new tab)' : 'Opened';
+      const settleTag =
+        result.settle && result.settle.reason !== 'skipped'
+          ? ` | settle: ${result.settle.reason} ${result.settle.elapsedMs}ms`
+          : '';
+      textParts.push(
+        `${prefix}: ${result.url}\nTitle: ${pageTitle(result)}${settleTag}${formatActionAnnotations(result)}`
+      );
+      appendObservation(result.observation, textParts, imageRef);
+      break;
     }
-    case 'status':
-      return formatStatus(result);
-    case 'attach':
-      return result.attached
-        ? `Attached to browser\nEndpoint: ${result.endpoint}\nCurrent URL: ${result.url}\nPage title: ${pageTitle(result)}\nTabs: ${result.tabs}`
-        : 'Switched to a plugin-launched browser (starts on the next action; your own browser is untouched)';
-    case 'tabs':
-      if (result.tabs) return formatTabs(result.tabs);
-      if (result.closed) return 'Tab closed';
-      if (result.closeTimedOut)
-        return 'Closing the tab timed out (its renderer may be unresponsive); it may still be open';
-      if (result.closeFailed) return `Failed to close the tab: ${result.closeFailed}`;
-      return `Current tab switched: ${result.url}\nPage title: ${pageTitle(result)}`;
-    case 'snapshot':
-      return formatTruncated(`URL: ${result.url}\n${String(result.snapshot || '')}`, result);
-    case 'extract':
-      return formatTruncated(String(result.text || ''), result);
-    case 'html':
-      return formatTruncated(String(result.html || ''), result);
-    case 'eval':
-      return `${String(result.value || '')}${formatActionAnnotations(result)}`;
-    case 'screenshot':
-      return result;
-    case 'click': {
-      const label = result.action && result.action !== 'click' ? result.action : 'click';
-      return `OK: ${label}${formatActionAnnotations(result)}`;
+
+    case 'act': {
+      if (result.failedStep) {
+        textParts.push(
+          `FAILED at step ${result.failedStep.index} (${result.failedStep.op}): ${result.failedStep.error}\n` +
+            `Completed ${result.completedSteps}/${result.totalSteps} step(s). URL: ${result.url}${formatActionAnnotations(result)}`
+        );
+        if (result.observation) {
+          textParts.push('--- Fresh recovery state ---');
+          appendObservation(result.observation, textParts, imageRef);
+        }
+      } else {
+        const opsList = (result.stepResults || []).map((s) => s.op).join(' → ');
+        const settleTag =
+          result.settle && result.settle.reason !== 'skipped'
+            ? ` | settle: ${result.settle.reason} ${result.settle.elapsedMs}ms`
+            : '';
+        textParts.push(
+          `OK (${result.completedSteps}/${result.totalSteps}: ${opsList})${settleTag}${formatActionAnnotations(result)}` +
+            (result.url ? `\nURL: ${result.url}` : '')
+        );
+        if (result.dialogHandled && result.dialogHandled.nextDialog) {
+          textParts.push(formatDialogPaused(result.dialogHandled.nextDialog));
+        }
+        appendObservation(result.observation, textParts, imageRef);
+      }
+      break;
     }
-    case 'select': {
-      const chosen = Array.isArray(result.selected) ? result.selected.join(', ') : '';
-      return `OK: select (${chosen || 'none'})${formatActionAnnotations(result)}`;
+
+    case 'inspect': {
+      const s = result.sections || {};
+      if (s.status) textParts.push(formatStatus(s.status));
+      if (s.tabs && s.tabs.tabs) textParts.push(formatTabs(s.tabs.tabs));
+      for (const k of ['interactive', 'diff', 'snapshot', 'text', 'html', 'screenshot']) {
+        if (s[k]) appendObservation(s[k], textParts, imageRef);
+      }
+      if (s.logs) textParts.push(formatLogs(s.logs));
+      const cleanNote = formatActionAnnotations(result).trim();
+      if (cleanNote) textParts.push(cleanNote);
+      break;
     }
-    case 'upload': {
-      const count = Array.isArray(result.files) ? result.files.length : 0;
-      return `OK: upload (${count} file(s))${formatActionAnnotations(result)}`;
+
+    case 'run': {
+      const header = `OK: browser_run${result.url ? ` (${result.url})` : ''}${formatActionAnnotations(result)}`;
+      textParts.push(header);
+      if (result.logs && result.logs.length) {
+        textParts.push(`[console]\n${result.logs.join('\n')}`);
+      }
+      textParts.push(`[result]\n${result.value}`);
+      appendObservation(result.observation, textParts, imageRef);
+      break;
     }
-    case 'dialog': {
-      const text = `Dialog ${result.handled} (${result.type}): "${result.message}"`;
-      return result.nextDialog ? `${text}\n${formatDialogPaused(result.nextDialog)}` : text;
-    }
-    case 'logs':
-      return formatLogs(result);
-    case 'type':
-    case 'fill':
-    case 'press':
-      return `OK: ${op}${formatActionAnnotations(result)}`;
-    case 'wait':
-      return result.waited === 'condition' ? `OK: wait (${result.url})` : 'OK: wait';
-    case 'close':
-      return result.detached
-        ? 'Disconnected from your browser (it was NOT closed and keeps running)'
-        : 'Browser instance closed (the next page operation starts it again)';
+
     default:
-      return JSON.stringify(result);
+      textParts.push(JSON.stringify(result));
   }
+
+  return imageRef.image
+    ? { text: textParts.join('\n\n'), image: imageRef.image }
+    : { text: textParts.join('\n\n') };
 }
